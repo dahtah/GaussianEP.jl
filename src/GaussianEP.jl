@@ -11,12 +11,14 @@ include("gaussian_posterior.jl")
 include("model.jl")
 include("moments.jl")
 include("state.jl")
+include("takahashi.jl")
 include("ep.jl")
 include("regpath.jl")
 include("spikeslab.jl")
 include("interface.jl")
 
 export QuadRule, GLMSites, Logit, PoisLik, PoisLikA, ep_glm,log_ml,se,logdensity,
+       takahashi_selected_inverse, takahashi_diag, selected_inverse, marginal_variances,
        Site, EPModel, EPApprox, ep, fit!, tilted_moments,
        IsingLik, GaussLik, RepulseLik, ConfineLik, LaplaceLik, SpikeSlabLik,
        ProbitLik, HardSphere,

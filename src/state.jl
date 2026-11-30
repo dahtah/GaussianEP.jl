@@ -299,32 +299,47 @@ end
 # (one gemm pass each) instead of O(B p²) (B gers). Returns nothing — caller
 # falls back to per-site applies with PD backtracking — when M is not PD,
 # det K ≤ 0, or |δr| exceeds rmax.
-function apply_sites!(st::DenseState, A::AbstractMatrix, δq::AbstractVector, δr::AbstractVector; rmax::Float64=1e12)
+# `w` (optional BatchWS from the EP workspace) supplies reusable buffers:
+# SA/AJ/SAJ/AJ2/Σt/μt are p×B, SAA/SAAJ/M/Minv are B×B, t/u/tmp are B.
+function apply_sites!(st::DenseState, A::AbstractMatrix, δq::AbstractVector, δr::AbstractVector; rmax::Float64=1e12, w=nothing)
     all(isfinite, δq) || return nothing
     all(isfinite, δr) || return nothing
     maximum(abs.(δr)) <= rmax || return nothing
-    SA = st.Σ * A                       # p×B
-    t = SA' * st.r                      # B — MUST use the OLD r (before the r update)
+    p, B = size(A)
+    T = eltype(st.Σ)
+    # exact-size views into the (possibly larger, grow-only) workspace buffers,
+    # so partial batches (B < workspace size) don't hit DimensionMismatch in mul!
+    SA   = w === nothing ? Matrix{T}(undef, p, B)  : view(_wsmat!(w.SA, p, B), :, 1:B)
+    t    = w === nothing ? Vector{T}(undef, B)      : view(_wsvec!(w.t, B), 1:B)
+    mul!(SA, st.Σ, A)                               # SA = ΣA, p×B
+    mul!(t, SA', st.r)                              # t = SA'r — MUST use the OLD r
     # columns with δq == 0 don't enter Q (D⁻¹ undefined there); they only
     # contribute to r (and hence μ) — handle them separately
     J = findall(!iszero, δq)
     if isempty(J)
         st.r .+= A * δr
-        st.μ .+= SA * δr                # μ⁺ = Σ r⁺ with Σ unchanged
+        st.μ .+= SA * δr                            # μ⁺ = Σ r⁺ with Σ unchanged
         return (δq, δr)
     end
-    d = δq[J]                           # b = |J|
+    d = δq[J]                                       # b = |J|
     all(isfinite, 1 ./ d) || return nothing
-    AJ = A[:, J]                        # p×b
-    SAJ = SA[:, J]                      # p×b
-    SAA = A' * SA                       # B×B, symmetric up to roundoff
-    SAAJ = Matrix(SAA[J, J])
+    b = length(J)
+    AJ   = w === nothing ? A[:, J]                 : copyto!(view(_wsmat!(w.AJ, p, B), :, 1:b), A[:, J])
+    SAJ  = w === nothing ? SA[:, J]                : copyto!(view(_wsmat!(w.SAJ, p, B), :, 1:b), SA[:, J])
+    SAA  = w === nothing ? Matrix{T}(undef, B, B)  : view(_wsmat!(w.SAA, B, B), 1:B, 1:B)
+    mul!(SAA, A', SA)                               # B×B, symmetric up to roundoff
+    SAAJ = w === nothing ? Matrix(SAA[J, J])       : copyto!(view(_wsmat!(w.SAAJ, B, B), 1:b, 1:b), SAA[J, J])
+    M    = w === nothing ? Matrix{T}(undef, b, b)  : view(_wsmat!(w.M, B, B), 1:b, 1:b)
+    Minv = w === nothing ? Matrix{T}(undef, b, b)  : view(_wsmat!(w.Minv, B, B), 1:b, 1:b)
+    u    = w === nothing ? Vector{T}(undef, b)     : view(_wsvec!(w.u, B), 1:b)
+    tmp  = w === nothing ? Vector{T}(undef, B)     : view(_wsvec!(w.tmp, B), 1:B)  # length B (SAA*δr)
+    μv   = w === nothing ? Vector{T}(undef, p)     : view(_wsvec!(w.μv, p), 1:p)   # length p
     if all(>(0), d)
-        # common case (sites add precision): M = D⁻¹ + SAA is symmetric and,
-        # for D > 0, K has positive eigenvalues iff M is PD — one Cholesky
-        # factorisation gives the PD test, logdet K = logdet M + Σ log d,
+        # common case (sites add precision): M = D⁻¹ + SAAJ is symmetric and,
+        # for D > 0, K = I + SAAJ·D has positive eigenvalues iff M is PD — one
+        # Cholesky factorisation gives the PD test, logdet K = logdet M + Σ log d,
         # and the inverse M⁻¹ = D·K⁻¹ = C\I
-        M = Diagonal(1 ./ d) .+ SAAJ
+        M .= Diagonal(1 ./ d) .+ SAAJ
         C = try
             cholesky(Symmetric(M))
         catch
@@ -332,26 +347,62 @@ function apply_sites!(st::DenseState, A::AbstractMatrix, δq::AbstractVector, δ
         end
         ld = 2 * sum(log, diag(C.L)) + sum(log, d)
         (isfinite(ld) && ld > -600) || return nothing
-        Minv = C \ I                    # M⁻¹ = D·K⁻¹, reusing the Cholesky factor
+        ldiv!(Minv, C, Matrix{T}(I, b, b))  # Minv = M⁻¹ = D·K⁻¹ (I b×b is small)
     else
-        # indefinite D: PD-ness of M is not the right test; check K's eigenvalues
-        # directly (they are real — K is similar to the symmetric
-        # I + SAA^{1/2} D SAA^{1/2}) and invert K by LU
-        K = I + SAAJ * Diagonal(d)
-        ev = eigvals(K)
-        all(e -> abs(imag(e)) < 1e-8 && real(e) > 0, ev) || return nothing
-        ld = sum(log, real.(ev))        # logdet K
+        # mixed-sign d: K = I + SAAJ·D is nonsymmetric but similar to the
+        # symmetric S = I + L'·D·L with SAAJ ≈ L·L' (SAAJ is PSD): K = L·S·L⁻¹.
+        # One Cholesky of S gives the PD test (S PD ⟺ all eigs of K > 0 ⟺
+        # Q⁺ = Q + A_J D A_J' stays PD) and logdet K = logdet S; the inverse is
+        # K⁻¹ = L·S⁻¹·L⁻¹ (NOT L·S⁻¹·L'), and M⁻¹ = K⁻¹·D.
+        ε = 1e-12 * max(tr(SAAJ), 1.0) / b
+        Lc = try
+            cholesky(Symmetric(Matrix(SAAJ) + ε * I))
+        catch
+            return nothing
+        end
+        L = Lc.L
+        S = I + L' * Diagonal(d) * L   # symmetric, similar to K = I + SAAJ·D
+        C = try
+            cholesky(Symmetric(S))      # fails ⟺ S not PD ⟺ K not PD → fallback
+        catch
+            return nothing
+        end
+        ld = 2 * sum(log, diag(C.L))    # logdet K = logdet S (similar matrices)
         (isfinite(ld) && ld > -600) || return nothing
-        Minv = Diagonal(d) * (try inv(K) catch; return nothing end)  # D·K⁻¹
+        ldiv!(SAAJ, C, Matrix{T}(I, b, b))  # SAAJ (no longer needed) = S⁻¹
+        mul!(M, L, SAAJ)                # M = L S⁻¹
+        rdiv!(M, LowerTriangular(L))    # M = L S⁻¹ L⁻¹ = K⁻¹
+        lmul!(Diagonal(d), M)           # M = D K⁻¹ = M⁻¹  (M = K D⁻¹ ⟹ M⁻¹ = D K⁻¹)
+        copyto!(Minv, M)
     end
-    mul!(st.Q, AJ .* d', AJ', 1.0, 1.0) # Q += A_J Diagonal(d) A_J'  (one gemm pass over Q)
+    # Q += A_J Diagonal(d) A_J'  (one gemm pass over Q)
+    if w === nothing
+        mul!(st.Q, AJ .* d', AJ', 1.0, 1.0)
+    else
+        AJ2 = view(_wsmat!(w.AJ2, p, B), :, 1:b)
+        copyto!(AJ2, AJ); AJ2 .*= d'
+        mul!(st.Q, AJ2, AJ', 1.0, 1.0)
+    end
     st.r .+= A * δr
     st.logdetQ += ld
-    mul!(st.Σ, SAJ, Minv * SAJ', -1.0, 1.0)      # Σ -= SA_J M⁻¹ SA_J' (one gemm pass over Σ)
-    u = Minv * (t[J] .+ SAA[J, :] * δr)          # b — exact μ update: μ⁺ = Σ⁺ r⁺
-    st.μ .+= SA * δr .- SAJ * u
+    # Σ -= SA_J M⁻¹ SA_J'  (one gemm pass over Σ); temp Σt = M⁻¹ SA_J' is b×p
+    Σt = w === nothing ? Minv * SAJ' : mul!(view(_wsmat!(w.Σt, B, p), 1:b, :), Minv, SAJ')
+    mul!(st.Σ, SAJ, Σt, -1.0, 1.0)
+    # exact μ update: μ⁺ = Σ⁺ r⁺ = μ + SA δr − SA_J M⁻¹ (t_J + SAA[J,:] δr)
+    mul!(tmp, SAA, δr)                  # tmp = SAA δr (B)
+    u .= view(t, J) .+ view(tmp, J)
+    mul!(view(tmp, 1:b), Minv, u)       # tmp[1:b] = M⁻¹ u  (no aliasing with u)
+    copyto!(u, view(tmp, 1:b))
+    mul!(μv, SA, δr)
+    st.μ .+= μv
+    mul!(μv, SAJ, u)
+    st.μ .-= μv
     return (δq, δr)                     # the applied change
 end
+
+# workspace buffer helpers: grow to at least (r, c) / n and return
+_wsmat!(m::Matrix{T}, r::Int, c::Int) where T = (size(m, 1) >= r && size(m, 2) >= c) ? m : zeros(T, r, c)
+_wsvec!(v::Vector{T}, n::Int) where T = length(v) >= n ? v : zeros(T, n)
 
 # --- interface: replace (Q, r) wholesale (warm starts across hyperparameters) ---
 function reset!(st::DenseState, Q::AbstractMatrix, r::AbstractVector)
@@ -635,12 +686,13 @@ mutable struct SparseState{T} <: AbstractEPState
     jacobi :: Bool  # frozen && jacobi: downdates are checked against the stale s
     shift :: T      # diagonal shift the last factorization needed (0 = Q was PD)
     approx_check :: Bool  # frozen && approx_check: downdates use the cached s (no refactor)
+    ad :: Vector{T} # scratch: densified sparse RHS for ldiv! (grown on demand)
 end
 
 function SparseState(Q0::AbstractMatrix, r0::AbstractVector)
     Q = sparse(Q0)
     r = Vector{Float64}(r0)
-    st = SparseState{Float64}(Q, r, ldlt(Symmetric(Q)), Int[], Int[], Int[], zeros(Float64, size(Q,1)), 0.0, 1.0, true, false, false, 0.0, false)
+    st = SparseState{Float64}(Q, r, ldlt(Symmetric(Q)), Int[], Int[], Int[], zeros(Float64, size(Q,1)), 0.0, 1.0, true, false, false, 0.0, false, Float64[])
     sync!(st)   # stale=true so this computes μ and logdetQ from the factor
     return st
 end
@@ -738,17 +790,15 @@ drift(st::SparseState) = 0.0                          # factor is exact when fre
 
 # posterior std devs sqrt(diag Σ) into buf for crit=:rel. Needs a fresh
 # factor: returns false (buffer untouched) when stale/frozen, so the caller
-# keeps the last good values. Cost O(p·nnz(L)) — only worth calling at
-# sync/refresh points, not per cycle.
+# keeps the last good values. Uses Takahashi selected inversion on the cached
+# factor (src/takahashi.jl): one pass over pattern(L), O(Σ nnz(col L)²), vs
+# p triangular solves before — only worth calling at sync/refresh points.
 function _post_sd!(buf::AbstractVector, st::SparseState)
     (getfield(st, :stale) || getfield(st, :frozen)) && return false
-    F = getfield(st, :F)
-    p = size(getfield(st, :Q), 1)
-    e = zeros(eltype(buf), p)
-    @inbounds for i in 1:p
-        fill!(e, 0.0)
-        e[i] = 1.0
-        buf[i] = sqrt(max(dot(e, F \ e), 1e-12))    # e_i' Q⁻¹ e_i (clamped if Q lost PD)
+    d = takahashi_diag(getfield(st, :F))
+    @inbounds for i in eachindex(buf)
+        # clamp: keep δ_rel large (no premature stop) instead of NaN if Q lost PD
+        buf[i] = sqrt(max(d[i], 1e-12))
     end
     return true
 end
@@ -886,7 +936,14 @@ function _updown_rank1!(st::SparseState, a::AbstractVector, δq::Real)
     i, v = findnz(sa)
     p = size(sa, 1)
     iperm = getfield(st, :iperm)
-    C = SparseArrays.CHOLMOD.Sparse(sparse(iperm[i], ones(Int, length(i)), sqrt(abs(δq)) .* v, p, 1))
+    ri = iperm[i]                        # permuted rows
+    if !issorted(ri)                     # CHOLMOD wants sorted rowval
+        σ = sortperm(ri); ri = ri[σ]; v = v[σ]
+    end
+    # build the p×1 update C directly as a CHOLMOD.Sparse (avoids the
+    # intermediate SparseMatrixCSC + conversion allocations per site);
+    # the constructor takes 0-based colptr/rowval (copied verbatim into CHOLMOD)
+    C = SparseArrays.CHOLMOD.Sparse(p, 1, Int[0, length(ri)], ri .- 1, sqrt(abs(δq)) .* v, 0)
     SparseArrays.CHOLMOD.lowrankupdowndate!(getfield(st, :F), C, δq > 0 ? Int32(1) : Int32(0))
     ok = SparseArrays.CHOLMOD.issuccess(getfield(st, :F))
     ok || setfield!(st, :stale, true)

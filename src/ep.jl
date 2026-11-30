@@ -9,6 +9,58 @@
 # path: the per-site `Sa = Σa` matvec result and the Δμ convergence buffer
 # are reused across sites and cycles, so the sequential hot path allocates
 # ~nothing per site (perf_alloc.md §3).
+# Reusable buffers for one mini-batch (size B) of rank-1 sites: the per-cycle
+# proposal vector `ups`, the stacked site matrix A (p×B), δq/δr, and the
+# temporaries of the fused rank-B apply (apply_sites!). `fit!` resizes once
+# per (p, B) change instead of allocating per batch/cycle (perf_profile.md §3).
+mutable struct BatchWS{T}
+    ups :: Vector{NamedTuple{(:dQ, :dr, :lz), Tuple{Matrix{T}, Vector{T}, T}}}
+    A :: Matrix{T}
+    δq :: Vector{T}
+    δr :: Vector{T}
+    SA :: Matrix{T}
+    AJ :: Matrix{T}
+    SAJ :: Matrix{T}
+    AJ2 :: Matrix{T}
+    Σt :: Matrix{T}
+    SAA :: Matrix{T}
+    SAAJ :: Matrix{T}
+    M :: Matrix{T}
+    Minv :: Matrix{T}
+    t :: Vector{T}
+    u :: Vector{T}
+    tmp :: Vector{T}
+    μv :: Vector{T}
+end
+
+function BatchWS{T}() where T
+    z = zeros(T, 0, 0)
+    return BatchWS{T}(NamedTuple{(:dQ, :dr, :lz), Tuple{Matrix{T}, Vector{T}, T}}[],
+        z, T[], T[], z, z, z, z, z, z, z, z, z, T[], T[], T[], T[])
+end
+
+# grow buffers to (p, B) if needed; returns the buffers
+function _fit_batchws!(w::BatchWS{T}, p::Int, B::Int) where T
+    length(w.ups) < B && resize!(w.ups, B)
+    for f in (:A, :SA, :AJ, :SAJ, :AJ2)
+        m = getfield(w, f)
+        (size(m, 1) == p && size(m, 2) >= B) || setfield!(w, f, zeros(T, p, B))
+    end
+    m = w.Σt
+    (size(m, 1) >= B && size(m, 2) == p) || setfield!(w, :Σt, zeros(T, B, p))
+    for f in (:SAA, :SAAJ, :M, :Minv)
+        m = getfield(w, f)
+        size(m, 1) >= B || setfield!(w, f, zeros(T, B, B))
+    end
+    length(w.δq) < B && resize!(w.δq, B)
+    length(w.δr) < B && resize!(w.δr, B)
+    length(w.t) < B && resize!(w.t, B)
+    length(w.u) < B && resize!(w.u, B)
+    length(w.tmp) < B && resize!(w.tmp, B)
+    length(w.μv) < p && resize!(w.μv, p)
+    return w
+end
+
 mutable struct EPWorkspace{T}
     Sa :: Vector{T}    # buffer for Sa = Σa (one matvec per site, shared cavity/apply)
     dμ :: Vector{T}    # buffer for Δμ in the convergence check
@@ -18,6 +70,7 @@ mutable struct EPWorkspace{T}
     sd :: Vector{T}       # posterior std devs sqrt(diag Σ), for crit=:rel (refreshed at syncs)
     cache_on :: Bool      # true while the marginal cache is in use
     ups :: Vector{NamedTuple{(:δq, :δr, :lz, :δs, :sa2), Tuple{T,T,T,T,T}}}  # per-site proposals (threaded cache sweep)
+    bws :: BatchWS{T}     # reusable buffers for the mini-batch sweep (ups, A, δq, δr, apply_sites! temps)
 end
 
 """
@@ -49,13 +102,16 @@ end
 
 Statistics.mean(G::EPApprox) = mean(G.state)
 Statistics.cov(G::EPApprox) = cov(G.state)
+Statistics.var(G::EPApprox) = marginal_variances(G.state)
+marginal_variances(G::EPApprox) = marginal_variances(G.state)
 """
     se(G::EPApprox)
 
-Standard errors of the posterior mean: `sqrt.(diag(cov(G)))` (new-core
-`EPApprox` path).
+Standard errors of the posterior mean: `sqrt.(marginal_variances(G))`. On the
+sparse backend the marginal variances come from Takahashi selected inversion
+(`takahashi_diag`), not from a dense inverse.
 """
-se(G::EPApprox) = sqrt.(diag(cov(G)))
+se(G::EPApprox) = sqrt.(marginal_variances(G))
 dim(G::EPApprox) = dim(G.state)
 nsites(G::EPApprox) = nsites(G.model)
 
@@ -107,7 +163,7 @@ function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, pow
     # (dispatch on the runtime type), so apply_site!/Σa are static and the
     # per-site init does not box through the abstract AbstractEPState field
     # (perf_alloc.md §3)
-    ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n])
+    ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}())
     # SparseState: freeze the factor for the whole init — one refactorization
     # instead of one per site (each rank-1 update marks the factor stale, and
     # ensure_fresh! would refactor per site otherwise: O(n) refactors, the
@@ -257,10 +313,31 @@ function _Σa_into!(buf::Vector{Float64}, st::CholeskyState, a::AbstractVector)
 end
 _Σa_into!(buf::Vector{Float64}, st::CholeskyState, a::AbstractSparseVector) = copyto!(buf, st.C \ a)
 _Σa_into!(buf::Vector{Float64}, st::AbstractEPState, a::AbstractVector) = copyto!(buf, Σa(st, a))
-# SparseState: one CHOLMOD solve into the buffer (refreshes the factor if stale)
+# SparseState: one CHOLMOD solve directly into the buffer (refreshes the
+# factor if stale) — ldiv! avoids the allocate-then-copy of `F \ a`
 function _Σa_into!(buf::Vector{Float64}, st::SparseState, a::AbstractVector)
     ensure_fresh!(st)
-    return copyto!(buf, st.F \ a)
+    LinearAlgebra.ldiv!(buf, getfield(st, :F), a)
+    return buf
+end
+# sparse site rows (e.g. unary GMRF sites): ldiv! needs a strided RHS, so
+# densify into the state's scratch vector (reused — no per-site p-allocation)
+# and solve in place
+function _Σa_into!(buf::Vector{Float64}, st::SparseState, a::AbstractSparseVector)
+    ensure_fresh!(st)
+    p = size(st.Q, 1)
+    ad = getfield(st, :ad)
+    if length(ad) < p
+        ad = zeros(Float64, p)
+        setfield!(st, :ad, ad)
+    end
+    fill!(ad, 0.0)
+    ii, vv = findnz(a)
+    @inbounds for k in eachindex(ii)
+        ad[ii[k]] = vv[k]
+    end
+    LinearAlgebra.ldiv!(buf, getfield(st, :F), ad)
+    return buf
 end
 
 # Fused rank-1 site update + apply (hot path, power == 1): scalar cavity
@@ -445,16 +522,17 @@ function _apply_batch!(G::EPApprox, st::DenseState, avs, b0::Int, b1::Int, ups, 
     blen = b1 - b0 + 1
     if avs !== nothing && blen >= 8
         p = dim(st)
-        A = Matrix{Float64}(undef, p, blen)          # columns = site rows a_i
-        δq = Vector{Float64}(undef, blen)
-        δr = Vector{Float64}(undef, blen)
+        w = _fit_batchws!(G.ws.bws, p, blen)          # reuse per-batch buffers
+        A = view(w.A, :, 1:blen)                      # columns = site rows a_i
+        δq = view(w.δq, 1:blen)
+        δr = view(w.δr, 1:blen)
         for k in 1:blen
             i = b0 + k - 1
             A[:, k] .= avs[i]
             δq[k] = damp * (ups[k].dQ[1, 1] - power * G.Qi[i][1, 1])
             δr[k] = damp * (ups[k].dr[1] - power * G.ri[i][1])
         end
-        applied = apply_sites!(st, A, δq, δr)
+        applied = apply_sites!(st, A, δq, δr; w=w)
         if applied !== nothing
             δqa, δra = applied
             for k in 1:blen
@@ -768,24 +846,36 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
     n = nsites(G)
     B = min(batch, n)
     δsite = 0.0
-    ups = Vector{NamedTuple{(:dQ, :dr, :lz)}}(undef, B)
+    ups = _fit_batchws!(G.ws.bws, dim(st), B).ups   # reused across cycles/batches
+    # thread the per-site compute only when there is enough work to amortize
+    # the dispatch: blen ≥ 2·nthreads AND blen·p ≥ 64·10³ (at p=100, B=64 the
+    # dispatch costs more than the threaded compute saves — perf_profile.md §1)
+    thread_ok = B >= 2 * Threads.nthreads() && B * dim(st) >= 64_000
     for b0 in 1:B:n
         b1 = min(b0 + B - 1, n)
         _batch_pre!(st)
         blen = b1 - b0 + 1
-        if blen >= 2 * Threads.nthreads()
+        if thread_ok
             Threads.@threads for k in 1:blen
                 ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol)
             end
         else
-            # small batch: serial compute, threading overhead dominates
+            # small batch / small p: serial compute, threading overhead dominates
             for k in 1:blen
                 ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol)
             end
         end
         for k in 1:blen
             i = b0 + k - 1
-            δsite = max(δsite, maximum(abs.(ups[k].dQ .- power .* G.Qi[i])), maximum(abs.(ups[k].dr .- power .* G.ri[i])))
+            # scalar loop — no broadcast temporaries per site (rank-1: 1×1 dQ)
+            dQ, dQi = ups[k].dQ, G.Qi[i]
+            dr, ri = ups[k].dr, G.ri[i]
+            for j in eachindex(dQ)
+                δsite = max(δsite, abs(dQ[j] - power * dQi[j]))
+            end
+            for j in eachindex(dr)
+                δsite = max(δsite, abs(dr[j] - power * ri[j]))
+            end
         end
         _apply_batch!(G, st, avs, b0, b1, ups, damp, power)   # fused rank-B on DenseState
         _batch_post!(st)
