@@ -81,7 +81,7 @@ mutable struct EPWorkspace{T}
 end
 
 """
-    EPApprox(M::EPModel; qr=QuadRule(20), stein=false, power=1.0)
+    EPApprox(M::EPModel; qr=QuadRule(20), stein=false, power=1.0, moments=:quadrature)
 
 EP approximation of an `EPModel`: natural parameters `Q = Q0 + Σᵢ Aᵢ'QᵢAᵢ`,
 `r = r0 + Σᵢ Aᵢ'rᵢ` with per-site precisions `Qi`, plus the Gaussian state
@@ -90,6 +90,10 @@ a full `Q`, `SparseState` for a sparse `Q0`). Constructed empty; run `fit!`
 (or `ep`) to converge. The `backend` keyword selects the state backend
 (`:auto` default; `:sparse` requires a sparse or `Diagonal` `Q0` — a dense
 `Q0` with `backend=:sparse` throws an `ArgumentError`, use `:auto`/`:dense`).
+`moments=:quadratic` selects the quadratic site moments
+(`cavity_quadratic_moments`, src/moments.jl: 2nd-order Taylor expansion of the
+log-tilted density at the cavity mean) for the site initialisation
+(rank-1 sites only) instead of the quadrature moments.
 """
 mutable struct EPApprox{T,M<:EPModel}
     model :: M
@@ -205,7 +209,7 @@ end
 # question 8; root cause in pois_stability.md). The unit cavity keeps the init
 # nodes within ±7.6·√d with spacing ~0.7·√d. The init is only a starting
 # point — the EP fixed point is unchanged.
-function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto)
+function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature)
     n = nsites(M)
     st = EPState(M.Q0, M.r0; backend=backend)
     Qi = Vector{Matrix{T}}(undef, n)
@@ -225,7 +229,7 @@ function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, pow
         st.jacobi = true
         freeze!(st)
     end
-    _init_sites!(st, M, qr, stein, power, Qi, ri, ws, T)
+    _init_sites!(st, M, qr, stein, power, Qi, ri, ws, T, moments)
     if st isa SparseState
         thaw!(st)                    # folds all init updates in: one refactor
         st.jacobi = false
@@ -235,7 +239,7 @@ function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, pow
     EPApprox{T,typeof(M)}(M, st, Qi, ri, zeros(T, n), logZ0, T(Inf), ws)
 end
 
-function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}) where {ST<:AbstractEPState, T}
+function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature) where {ST<:AbstractEPState, T}
     for i in 1:nsites(M)
         s = M.sites[i]
         A = s.A
@@ -248,7 +252,9 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
             # Qp = pd_inv(Σt) = 1/clamp(σ2,1e-12,Inf), psd_project of the 1×1
             # Qp-Λc = clamp(Qp-1, 0, Inf)) but without per-site small matrices
             # and 1×1 eigen decompositions (perf_alloc.md §2)
-            _, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, off, one(T), qr, stein, power)
+            _, μt, σ2t = moments === :quadratic ?
+                _quadratic_moments_scalar(s.lik, s.y, off, one(T), power) :
+                _tilted_moments_scalar(s.lik, s.y, off, one(T), qr, stein, power)
             Qp = 1 / max(σ2t, 1e-12)
             rp = Qp * (μt - off)       # back to ξ-space: μt is the η-space tilted mean
             qi = max(Qp - 1, zero(T))
@@ -268,6 +274,7 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
                 Qi[i][1, 1], ri[i][1] = applied
             end
         else
+            moments === :quadratic && throw(ArgumentError("moments=:quadratic supports rank-1 sites only, got rank $d"))
             S = Symmetric(Matrix{T}(I, d, d))   # fixed unit cavity in ξ-space ...
             mv = zeros(T, d)                    # ... at m = 0 (η-space mean = off)
             z, lzt, μt, Σt = tilted_moments(s.lik, s.y, mv .+ off, S, qr, stein=stein, power=power)
@@ -329,16 +336,24 @@ _has_analytic_rule(lik, power) = false
 # robust=true: if the GH rule and the trapezoid rule disagree on the tilted
 # moments by more than robust_tol (under-resolved cavity: kinked/bounded/
 # strongly informative factor), recompute with the trapezoid rule.
-function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64)
+# moments=:quadratic: quadratic site update — moments of the 2nd-order
+# Taylor expansion of the tilted log-density at the CAVITY MEAN
+# (cavity_quadratic_moments, src/moments.jl; site precision −α·∇²log fᵢ(m),
+# quasi-Newton), no quadrature involved.
+function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64, moments::Symbol=:quadrature)
     s = G.model.sites[i]
     off = s.offset                   # η = a'x + off; tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
     m1 = cv.m[1]; s2 = cv.S[1, 1]
     # NB: go through the tilted_moments dispatcher so analytic rules
     # (GLik, IsingLik, SpikeSlabLik, GaussLik) are used when available
-    z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], qr, stein=stein, power=power)
-    if robust && !_has_analytic_rule(s.lik, power) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
-        z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], trap_rule(8.0, 3201), stein=stein, power=power)
+    if moments === :quadratic
+        z, lzt, μt, Σt = cavity_quadratic_moments(s.lik, s.y, m1 + off, s2; power=power)
+    else
+        z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], qr, stein=stein, power=power)
+        if robust && !_has_analytic_rule(s.lik, power) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
+            z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], trap_rule(8.0, 3201), stein=stein, power=power)
+        end
     end
     Qp = 1 / Σt[1, 1]; rp = Qp * (μt[1] - off)   # ξ-space natural param (μt is the η-space mean)
     Λc = 1 / s2; λc = Λc * m1
@@ -347,7 +362,11 @@ function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float
         lz = lzt + _logpart1(Λc, λc) - _logpart1(Qp, rp)
     else
         cv1 = cavity(G, i, 1.0)
-        _, lzt1, μt1, Σt1 = tilted_moments(s.lik, s.y, [cv1.m[1] + off], cv1.S, qr, stein=stein, power=1.0)
+        if moments === :quadratic
+            _, lzt1, μt1, Σt1 = cavity_quadratic_moments(s.lik, s.y, cv1.m[1] + off, cv1.S[1, 1]; power=1.0)
+        else
+            _, lzt1, μt1, Σt1 = tilted_moments(s.lik, s.y, [cv1.m[1] + off], cv1.S, qr, stein=stein, power=1.0)
+        end
         Qp1 = 1 / Σt1[1, 1]; rp1 = Qp1 * (μt1[1] - off)
         Λc1 = 1 / cv1.S[1, 1]; λc1 = Λc1 * cv1.m[1]
         lz = lzt1 + _logpart1(Λc1, λc1) - _logpart1(Qp1, rp1)
@@ -528,10 +547,11 @@ function _hot1d_apply!(G::EPApprox, i, a::AV, st::ST, δq, δr, lz, sa2, use_cac
     return
 end
 
-function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Float64=1.0, robust::Bool=false, robust_tol::Float64=1e-6)
+function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Float64=1.0, robust::Bool=false, robust_tol::Float64=1e-6, moments::Symbol=:quadrature)
     if size(G.model.sites[i].A, 1) == 1
-        return _site_update_1d(G, i, qr, stein, power, robust, robust_tol)
+        return _site_update_1d(G, i, qr, stein, power, robust, robust_tol, moments)
     end
+    moments === :quadratic && throw(ArgumentError("moments=:quadratic supports rank-1 sites only, got rank $(size(G.model.sites[i].A, 1))"))
     s = G.model.sites[i]
     off = s.offset                   # η = A*x + off: tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
@@ -656,7 +676,8 @@ end
 """
     fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0,
          stein=false, parallel=false, power=1.0, resync=10, robust=false,
-         robust_tol=1e-6, verbose=true)
+         robust_tol=1e-6, crit=:rel, refresh=1, ess_min=0.0, batch=0,
+         moments=:quadrature, verbose=true)
 
 Run expectation propagation on `G` in place until convergence (or
 `maxcycles`), and return `G`. Same keyword semantics as [`ep`](@ref):
@@ -666,17 +687,25 @@ uses Stein/autodiff moments for rank-1
 sites, `power=α` is fractional EP (target unchanged), `resync` is how often
 (in cycles) the state is resynced from `Q` (Woodbury drift), `robust=true`
 auto-switches a site to the trapezoid rule when `moment_disagreement` flags
-its cavity. Convergence is measured on both the mean and the site natural
-parameters. `verbose=true` (default) prints a one-line convergence summary
-(cycles run, final δ, tol, crit, sweep mode) after the loop; the
-non-convergence warning is always printed, regardless of `verbose`.
+its cavity. `moments=:quadratic` uses the quadratic site moments
+(`cavity_quadratic_moments`, src/moments.jl): each rank-1 site update matches
+the Gaussian of the 2nd-order Taylor expansion of the log-tilted density at
+the cavity mean — site precision `−α·∇²log fᵢ(m)` plus a gradient shift, a
+quasi-Newton update — instead of the exact tilted moments. Exact on Gaussian
+targets, useful for debugging and as an initialisation (rank-1 sites only;
+the cached-marginal mode is disabled in this mode). Convergence is measured
+on both the mean and the site natural parameters. `verbose=true` (default)
+prints a one-line
+convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
+loop; the non-convergence warning is always printed, regardless of
+`verbose`.
 """
-function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, verbose::Bool=true)
+function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
     # function barrier on the concrete state type: ONE dynamic dispatch per
     # fit! call instead of one per site — inside _fit_impl! the state local is
     # statically typed, so the hot path allocates nothing per site
     # (perf_alloc.md §3)
-    return _fit_impl!(G, G.state; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, verbose=verbose)
+    return _fit_impl!(G, G.state; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
 end
 
 # Fill the per-site marginal cache (m_i, s_i) = (a_i'μ, a_i'Σa_i) from the
@@ -877,15 +906,18 @@ end
 # --- the three sweep bodies (return δsite, the max site-param change) ------
 
 # sequential Gauss-Seidel: fused scalar hot path for rank-1 sites at power=1
-# (st is concretely typed by the caller → static dispatch, 0 B/site)
-function _sweep_sequential!(G::EPApprox, st::AbstractEPState, avs, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, robust::Bool, robust_tol::Float64)
+# (st is concretely typed by the caller → static dispatch, 0 B/site).
+# moments=:quadratic bypasses the hot path (site_update → _site_update_1d →
+# cavity_quadratic_moments): it is a debugging/initialisation mode, not a
+# hot path.
+function _sweep_sequential!(G::EPApprox, st::AbstractEPState, avs, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, robust::Bool, robust_tol::Float64, moments::Symbol=:quadrature)
     δsite = 0.0
     for i in 1:nsites(G)
-        if size(G.model.sites[i].A, 1) == 1 && power == 1.0
+        if size(G.model.sites[i].A, 1) == 1 && power == 1.0 && moments === :quadrature
             a = avs === nothing ? _rowvec(G.model.sites[i].A) : avs[i]
             δsite = max(δsite, _site_update_apply_1d!(G, i, a, st, qr, stein, damp, robust, robust_tol))
         else
-            dQ, dr, lz = site_update(G, i, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol)
+            dQ, dr, lz = site_update(G, i, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol, moments=moments)
             δsite = max(δsite, maximum(abs.(dQ .- power .* G.Qi[i])), maximum(abs.(dr .- power .* G.ri[i])))
             update_site!(G, i, dQ, dr, lz, damp, power)
         end
@@ -899,7 +931,7 @@ end
 # batches' updates. B = n recovers full Jacobi, B = 1 sequential. Fixes the
 # stability of full Jacobi on GLMs (minibatch.md): B ~ sqrt(n)..n/8 at damp=1
 # converges where Jacobi does not, to the same fixed point.
-function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, robust::Bool, robust_tol::Float64)
+function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, robust::Bool, robust_tol::Float64, moments::Symbol=:quadrature)
     n = nsites(G)
     B = min(batch, n)
     δsite = 0.0
@@ -914,12 +946,12 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
         blen = b1 - b0 + 1
         if thread_ok
             Threads.@threads for k in 1:blen
-                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol)
+                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol, moments=moments)
             end
         else
             # small batch / small p: serial compute, threading overhead dominates
             for k in 1:blen
-                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol)
+                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol, moments=moments)
             end
         end
         for k in 1:blen
@@ -985,7 +1017,7 @@ end
 # --- the two loops ------------------------------------------------------------
 
 # main loop: sequential (batch=0) or mini-batch (batch>0) sweeps
-function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64, crit::Symbol, resync::Int)
+function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64, crit::Symbol, resync::Int, moments::Symbol=:quadrature)
     ws = G.ws
     m = copy(st.μ)
     δ = Inf
@@ -995,8 +1027,8 @@ function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr:
         _pre_sweep!(st, G, ws, avs, false, false, c, resync)
         crit === :rel && _post_sd!(ws.sd, st)
         δsite = batch > 0 ?
-            _sweep_batch!(G, st, avs, batch, qr, stein, damp, power, robust, robust_tol) :
-            _sweep_sequential!(G, st, avs, qr, stein, damp, power, robust, robust_tol)
+            _sweep_batch!(G, st, avs, batch, qr, stein, damp, power, robust, robust_tol, moments) :
+            _sweep_sequential!(G, st, avs, qr, stein, damp, power, robust, robust_tol, moments)
         _fold_sweep!(st, false, false)
         dμ = ws.dμ                       # Δμ into the workspace buffer (no alloc)
         dμ .= st.μ .- m
@@ -1038,15 +1070,16 @@ end
 
 # --- driver -------------------------------------------------------------------
 
-function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, verbose::Bool=true) where {ST<:AbstractEPState}
+function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true) where {ST<:AbstractEPState}
     ws = G.ws
     n = nsites(G)
     avs = _site_row_views(G)
     batch, parallel = _normalize_sweep(batch, parallel, n)
     # cached-marginal mode is a property of full sweeps (B = n): only then are
     # all proposals computed against the same state, so the marginals can be
-    # cached and refreshed
-    use_cache = parallel && _cache_eligible(st) && avs !== nothing && power == 1.0
+    # cached and refreshed. The quadratic-moments mode is not supported there
+    # (it bypasses the fused hot path), so it disables the cache.
+    use_cache = parallel && _cache_eligible(st) && avs !== nothing && power == 1.0 && moments === :quadrature
     ws.cache_on = use_cache
     if crit === :rel
         # posterior sd scale for the relative criterion; ws.sd starts at ones
@@ -1056,7 +1089,7 @@ function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6
     if use_cache
         δ, ncycles = _fit_cached_loop!(G, st, avs; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, resync=resync)
     else
-        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, robust=robust, robust_tol=robust_tol, crit=crit, resync=resync)
+        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, robust=robust, robust_tol=robust_tol, crit=crit, resync=resync, moments=moments)
     end
     if use_cache && !(st isa SparseState)
         _rebuild_state_from_sites!(st, G, avs)   # fold the last sweeps into (Q, r)
@@ -1080,7 +1113,7 @@ end
 """
     ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0,
        stein=false, parallel=false, power=1.0, resync=10, robust=false,
-       robust_tol=1e-6, crit=:rel)
+       robust_tol=1e-6, crit=:rel, moments=:quadrature)
 
 Run expectation propagation on `M` until convergence and return the
 `EPApprox`. `damp` ∈ (0,1] damps the site updates, `parallel=true` uses
@@ -1091,7 +1124,14 @@ is how often (in cycles) the state is resynced from `Q` (Woodbury drift).
 `robust=true` re-computes rank-1 tilted moments with the trapezoid rule
 (`trap_rule`) whenever `moment_disagreement` against `qr` exceeds
 `robust_tol` — the robust integration mode for kinked/bounded factors
-(status.md; `test/quadrature.jl`). `crit` selects the convergence criterion:
+(status.md; `test/quadrature.jl`). `moments=:quadratic` selects the
+quadratic site moments (`cavity_quadratic_moments`, src/moments.jl):
+each rank-1 site update matches the Gaussian of the 2nd-order Taylor
+expansion of the log-tilted density at the cavity mean (site precision
+`−α·∇²log fᵢ(m)`, quasi-Newton) instead of the exact tilted moments — exact
+on Gaussian targets, useful for debugging and as an initialisation (rank-1
+sites only; the cached-marginal mode is disabled in this mode). `crit`
+selects the convergence criterion:
 `:rel` (default) = maxᵢ |Δμᵢ|/sqrt(Σᵢᵢ) (scale-free), `:strict` = max|Δμ| and max site-param change, `:max` = max|Δμ|,
 `:mean` = mean|Δμ| (the legacy `ep_glm` criterion, perf_gap.md §1),
 `:rel` = maxᵢ |Δμᵢ| / sqrt(Σᵢᵢ) — scale-free: the mean has stabilised to a
@@ -1119,17 +1159,36 @@ convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
 loop; `verbose=false` silences it (the non-convergence warning is always
 printed).
 """
-function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, verbose::Bool=true)
-    G = EPApprox(M, qr=qr, stein=stein, power=power, backend=backend)
-    fit!(G, qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, verbose=verbose)
+function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
+    G = EPApprox(M, qr=qr, stein=stein, power=power, backend=backend, moments=moments)
+    fit!(G, qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
 end
 
 """
     log_ml(G::EPApprox)
 
-EP estimate of the log marginal likelihood of the model, in the convention
-`log Z - log Z0` where `Z = ∫ exp(logpost_unnorm(x)) dx` and `Z0` is the
-partition function of the base measure `exp(-.5 x'Q0 x + r0'x)`.
+EP estimate of the log marginal likelihood of the model **as written**:
+
+    log_ml(G) = logZ(Q, r) - logZ0 + Σᵢ logzᵢ
+
+with `logZ(Q,r) = ½(p log 2π - logdet Q + r'Q⁻¹r)` the partition function of
+the Gaussian approximation `q`, `logZ0` that of the base measure
+`exp(-.5 x'Q0 x + r0'x)`, and `logzᵢ = log zᵢ + logZ(Λc, λc) - logZ(Qp, rp)`
+the per-site EP evidence terms (`zᵢ = ∫ fᵢ(η) N(η; cavity) dη`).
+
+**Convention** (status.md TODO "log_ml constant bookkeeping"): there is NO
+side channel for normalization constants — they live INSIDE `log_dens`. All
+built-in observation likelihoods (`Logit`, `ProbitLik`, `BernLik`, `PoisLik`,
+`PoisLikA`, `GaussLik`, `GLik(σ)`, `LaplaceLik`) are fully normalized in
+`log_dens(lik, η, y) = log p(y | η)`, so for models built from them
+`log_ml(G)` is the FULL log marginal likelihood `log m(y)`. (The factor/prior
+sites `IsingLik`, `HardSphere`, `RepulseLik`, `ConfineLik`, `SpikeSlabLik` are
+unnormalized by design — `log_ml` is then the evidence of the model as written,
+which is what you want for those.) A custom likelihood that is deliberately
+unnormalized must track its own constant: `log_ml(G)` then excludes it, and the
+user adds it back to get `log m(y)`. Note a Binomial(k, n) observation expanded
+into `n` Bernoulli sites drops `log C(n, k)` — that group constant is the
+user's to add (a future `BinomialLik(k,n)` would carry it inside `log_dens`).
 
 O(p) thanks to the online state bookkeeping: `logZ(Q, r)` uses the maintained
 `logdet Q` and `r'Σr = r'μ` instead of fresh O(p³) factorizations.

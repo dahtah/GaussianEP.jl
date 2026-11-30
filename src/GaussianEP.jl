@@ -19,7 +19,7 @@ include("interface.jl")
 
 export QuadRule, GLMSites, Logit, PoisLik, PoisLikA, ep_glm,log_ml,se,logdensity,
        takahashi_selected_inverse, takahashi_diag, selected_inverse, marginal_variances,
-       Site, EPModel, EPApprox, ep, fit!, tilted_moments,
+       Site, EPModel, EPApprox, ep, fit!, tilted_moments, cavity_quadratic_moments,
        IsingLik, GaussLik, RepulseLik, ConfineLik, LaplaceLik, SpikeSlabLik,
        ProbitLik, HardSphere, BinomialLik,
        glm_model, ising_model, gas_model, sparse_lm, spike_slab_lm,

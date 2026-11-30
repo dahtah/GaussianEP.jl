@@ -183,12 +183,15 @@ end
 # --- scalar analytic tilted moments for rank-1 sites ---
 # Each returns (lz, μ, σ2) or `nothing` (→ quadrature fallback). Mirrors the
 # vector rules above but without any small-matrix allocation (hot path).
-function _tm1_analytic(::GLik, y::Real, m1::Real, s2::Real, power::Float64)
+function _tm1_analytic(g::GLik, y::Real, m1::Real, s2::Real, power::Float64)
     α = power
-    Λ = 1/s2 + α
-    μ = (m1/s2 + α*y)/Λ
+    a = α / g.σ^2          # kernel precision of f^α, with f(η) = N(y; η, σ²)
+    Λ = 1/s2 + a
+    μ = (m1/s2 + a*y)/Λ
     σ2 = 1/Λ
-    lz = -.5*α*log(2π) + .5*log(2π/α) - .5*(y-m1)^2/(s2+1/α) - .5*log(2π*(s2+1/α))
+    # lz = log ∫ N(y;η,σ²)^α N(η;m1,s2) dη  (carries the -α·log σ normalization;
+    # for σ = 1 this reduces bit-identically to the unit-variance formula)
+    lz = -.5*α*(log(2π) + 2*log(g.σ)) + .5*log(2π/a) - .5*(y-m1)^2/(s2+1/a) - .5*log(2π*(s2+1/a))
     (lz, μ, σ2)
 end
 _tm1_analytic(::GaussLik, y::AbstractVector, m1::Real, s2::Real, power::Float64) =
@@ -296,14 +299,15 @@ function _tilted_moments_scalar(lik::Likelihood, y, m1::Real, s2::Real, qr::Quad
 end
 
 
-# analytic: Gaussian likelihood N(y; η, 1), rank 1. power=α gives moments of f^α.
-function tilted_moments(::GLik, y::Real, m::AbstractVector, S::AbstractMatrix, qr::QuadRule; stein::Bool=false, power::Float64=1.0)
+# analytic: Gaussian likelihood N(y; η, σ²), rank 1. power=α gives moments of f^α.
+function tilted_moments(g::GLik, y::Real, m::AbstractVector, S::AbstractMatrix, qr::QuadRule; stein::Bool=false, power::Float64=1.0)
     α = power
     m1 = m[1]; s2 = S[1,1]
-    Λ = 1/s2 + α
-    μ = (m1/s2 + α*y)/Λ
+    a = α / g.σ^2
+    Λ = 1/s2 + a
+    μ = (m1/s2 + a*y)/Λ
     σ2 = 1/Λ
-    lz = -.5*α*log(2π) + .5*log(2π/α) - .5*(y-m1)^2/(s2+1/α) - .5*log(2π*(s2+1/α))
+    lz = -.5*α*(log(2π) + 2*log(g.σ)) + .5*log(2π/a) - .5*(y-m1)^2/(s2+1/a) - .5*log(2π*(s2+1/a))
     (z=exp(lz), lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1))
 end
 
@@ -440,4 +444,78 @@ function moment_disagreement(lik::Likelihood, y, m::Real, s2::Real, qr::QuadRule
     a = _tilted_moments_1d(lik, y, m, s2, qr, false, 1.0)
     b = _tilted_moments_1d(lik, y, m, s2, trap_rule(L, N), false, 1.0)
     max(abs(a.lz - b.lz), abs(a.μ[1] - b.μ[1]), abs(a.Σ[1,1] - b.Σ[1,1]))
+end
+
+# ===========================================================================
+# Quadratic site moments: moments of the 2nd-order TAYLOR expansion of the
+# log-tilted density AT THE CAVITY MEAN m (status.md TODO). For a rank-1
+# cavity N(m, s2), with the log tilted density up to the Gaussian normaliser
+#   g(η) = α·log_dens(lik, η, y) − (η−m)²/(2 s2),
+# Taylor-expand at the cavity mean:
+#   g(η) ≈ g(m) + g'(m)·(η−m) + ½ g''(m)·(η−m)².
+# The Gaussian matching this quadratic has precision and linear term
+#   Q = −g''(m) = 1/s2 − α·ℓ''(m),    r = g'(m) + Q·m = α·ℓ'(m) + Q·m,
+# (ℓ = log_dens(lik, ·, y); the cavity contributes 0 to g'(m) and −1/s2 to
+# g''(m)), hence moments  μ = m + g'(m)/Q,  Σ = 1/Q  (Q clamped positive) and
+#   lz = g(m) + ½ g'(m)²/Q − ½ log(Q·s2)
+# (Gaussian integral of the Taylor polynomial, incl. the cavity normaliser
+# 1/√(2π s2)). Because the cavity's own Hessian −1/s2 cancels against cavity
+# removal, the SITE natural parameters reduce to
+#   Qi = Q − 1/s2 = −α·ℓ''(m),   ri = r − m/s2 = α·ℓ'(m) − α·m·ℓ''(m),
+# i.e. a low-rank QUASI-NEWTON update depending only on the gradient and
+# Hessian of the site log-likelihood at the cavity mean (in this mode EP is
+# a quasi-Newton SGD-like algorithm). Exact on Gaussian targets (GLik /
+# GaussLik: g is exactly quadratic, so the Taylor expansion at m is exact,
+# err ~1e-15 incl. power=α). Selected in the EP loop with
+# `ep(...; moments=:quadratic)` / `fit!(...; moments=:quadratic)`.
+# ===========================================================================
+
+# scalar core of the quadratic mode: (lz, μ, σ2) of the Gaussian matching
+# the 2nd-order Taylor expansion of g at the cavity mean m1 — derivatives
+# evaluated directly at m1 with ForwardDiff (Dual numbers on log_dens).
+function _quadratic_moments_scalar(lik::Likelihood, y, m1::Real, s2::Real, power::Float64)
+    !(s2 > 0) && return (-Inf, m1, s2)    # degenerate cavity: no information
+    try
+        ℓ1 = ForwardDiff.derivative(η -> log_dens(lik, η, y), m1)                          # ℓ'(m)
+        ℓ2 = ForwardDiff.derivative(η -> ForwardDiff.derivative(ξ -> log_dens(lik, ξ, y), η), m1)  # ℓ''(m)
+        g1 = power * ℓ1                       # g'(m)  (cavity term vanishes at η = m)
+        Q = 1 / s2 - power * ℓ2               # −g''(m) = site precision + cavity precision
+        Q = isfinite(Q) ? max(Q, 1e-12) : 1e-12   # clamp to stay a valid Gaussian
+        μ = m1 + g1 / Q
+        gv = power * log_dens(lik, m1, y)     # g(m)  (cavity term vanishes at η = m)
+        lz = isfinite(gv) ? gv + 0.5 * g1^2 / Q - 0.5 * log(Q * s2) : -Inf
+        return (lz, μ, 1 / Q)
+    catch
+        # non-differentiable log_dens (hard constraints): no quadratic
+        # information — cavity moments (the site update becomes a no-op)
+        return (-Inf, m1, s2)
+    end
+end
+
+"""
+    cavity_quadratic_moments(lik, y, m, s2; power=1.0)
+    cavity_quadratic_moments(lik, y, m::AbstractVector, S::AbstractMatrix; power=1.0)
+
+"Quadratic" site moments: moments of the 2nd-order Taylor expansion of the
+log-tilted density `g(η) = α·log_dens(lik, η, y) − (η−m)²/(2s2)` **at the
+cavity mean** `m` (not at its mode), for a rank-1 cavity `N(m, s2)`: returns
+the same `(z, lz, μ, Σ)` tuple shape as [`tilted_moments`](@ref), with
+precision `Q = −g''(m) = 1/s2 − α·d²log_dens(lik, m, y)` (clamped positive),
+`μ = m + g'(m)/Q`, `Σ = 1/Q`, and `lz = g(m) + ½ g'(m)²/Q − ½ log(Q·s2)` (the
+Gaussian integral of the Taylor polynomial). Since the cavity Hessian
+cancels in the inclusion–deletion, the site natural parameters reduce to the
+quasi-Newton update `Qi = −α·d²log_dens(lik, m, y)` and
+`ri = α·dlog_dens(lik, m, y) − α·m·d²log_dens(lik, m, y)` — only the gradient
+and Hessian of the site log-likelihood at the cavity mean. `power=α` gives
+the expansion of `f^α` (fractional EP). Exact on Gaussian targets (`GLik`,
+`GaussLik` with a scalar observation: err ~1e-15). Selected inside the EP
+loop with `ep(...; moments=:quadratic)` / `fit!(...; moments=:quadratic)`.
+"""
+function cavity_quadratic_moments(lik::Likelihood, y, m::Real, s2::Real; power::Float64=1.0)::NamedTuple{(:z, :lz, :μ, :Σ), Tuple{Float64, Float64, Vector{Float64}, Matrix{Float64}}}
+    lz, μ, σ2 = _quadratic_moments_scalar(lik, y, m, s2, power)
+    (z=exp(lz), lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1))
+end
+function cavity_quadratic_moments(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix; power::Float64=1.0)
+    length(m) == 1 || throw(ArgumentError("cavity_quadratic_moments supports rank-1 cavities only, got rank $(length(m))"))
+    cavity_quadratic_moments(lik, y, m[1], S[1, 1]; power=power)
 end

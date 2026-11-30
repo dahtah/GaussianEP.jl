@@ -67,6 +67,11 @@ end
 GLM as an `EPModel`: prior `N(0, τ⁻¹I)` on the p coefficients and one rank-1
 site per observation, `A_i = X[:,i]'`, `f_i(η) = exp(log_dens(lik, η, y_i))`.
 `X` is p×n.
+For Gaussian observations with known noise sd `σ`, use UNSCALED `X`, `y` with
+the fully normalized `GLik(σ)`: `glm_model(X, y, GLik(σ), τ)` models
+`yᵢ = X[:,i]'x + εᵢ`, `εᵢ ~ N(0, σ²)` — normalization constants live inside
+`log_dens`, so `log_ml(G) = log m(y)` (do NOT pre-scale `X`/`y` by `1/σ`, that
+would double-apply σ).
 """
 function glm_model(X::AbstractMatrix, y, lik, τ=0.01)
     p, n = size(X)

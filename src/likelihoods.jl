@@ -1,18 +1,46 @@
 #basic idea of Likelihood type stolen from GaussianProcesses.jl
 abstract type Likelihood end
 
+# CONVENTION (status.md TODO "log_ml constant bookkeeping"): the built-in
+# observation likelihoods are FULLY NORMALIZED inside `log_dens` —
+# `log_dens(lik, η, y)` is the log observation density/pmf `log p(y | η)`,
+# constants included (e.g. GLik(σ) carries the `-log σ - ½log 2π` of
+# N(y; η, σ²)). Hence `log_ml(G)` is the full log marginal likelihood `log m(y)`
+# for models built from them. A custom likelihood that is deliberately
+# UNNORMALIZED is the user's responsibility: `log_ml` then reports the evidence
+# of the model as written, and the missing constant must be tracked (and added)
+# by the user.
+
 # standard-normal cdf/pdf in log form, built on SpecialFunctions (erfc/erfcx)
 _normcdf(x) = 0.5 * erfc(-x / sqrt(2))
 _normlogcdf(x) = x < 0 ? log(0.5) + log(erfcx(-x / sqrt(2))) - 0.5 * x^2 :
                           log(0.5 * erfc(-x / sqrt(2)))
 _normlogpdf(x) = -0.5 * x^2 - 0.5 * log(2π)
 
-#for debugging purposes, Gaussian likelihood with variance 1.
-struct GLik <: Likelihood
-end
+"""
+    GLik(σ=1.0)
 
-function log_dens(glik::GLik, f, y)
-    return -.5*(f-y)^2 - .5*log(2π)
+Gaussian likelihood with known noise standard deviation `σ`, FULLY NORMALIZED
+on the UNSCALED linear predictor:
+`log_dens(GLik(σ), η, y) = -.5*((η-y)/σ)^2 - log(σ) - .5*log(2π)`,
+i.e. the log-density of `N(y; η, σ²)`. Use it directly on unscaled sites:
+`glm_model(X, y, GLik(σ), τ)` models `yᵢ = X[:,i]'x + εᵢ`, `εᵢ ~ N(0, σ²)`.
+(Do NOT pre-scale `X`/`y` by `1/σ` with `GLik(σ)` — that would double-apply σ;
+the old scaled-site convention `glm_model(X./σ, y./σ, GLik(), τ)` is obsolete,
+though it describes the same model: the factor shape `-.5((η-y)/σ)²` is
+identical, so the EP fixed point is unchanged, only the constant `-log σ`
+moves into `log_dens`.) Because `log_dens` is normalized, `log_ml(G)` is the
+full log marginal likelihood `log m(y)` for Gaussian observation models.
+`GLik()` is the unit-variance case `σ = 1`, bit-identical to
+`-.5*(η-y)^2 - .5*log(2π)`.
+"""
+struct GLik <: Likelihood
+    σ :: Float64
+end
+GLik() = GLik(1.0)
+
+function log_dens(g::GLik, f, y)
+    return -.5*((f-y)/g.σ)^2 - log(g.σ) - .5*log(2π)
 end
 
 """

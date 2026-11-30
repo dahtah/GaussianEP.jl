@@ -115,14 +115,18 @@ function log_ess(lw)
     2*logsumexp(lw)-logsumexp(2*lw)
 end
 
-#For debugging - log ML for Gaussian data (GLM sites have A_i = X[:,i]', so the
-#p×n design matrix is recovered from the sites)
+#For debugging - exact log ML for Gaussian observation sites (GLM sites have
+#A_i = X[:,i]', so the p×n design matrix is recovered from the sites). The
+#noise variance is read off the sites' likelihood when it is a GLik(σ)
+#(default σ=1), so this matches log_ml(G) for glm_model(X, y, GLik(σ), τ).
 function log_ml_gaussian(G::GLMApprox,y)
     M = G.model
     X = reduce(hcat, [s.A' for s in M.sites])
     n = length(y)
     Q0 = G.state.τ .* Matrix{Float64}(M.Q0)
-    N = MultivariateNormal(zeros(n),Symmetric(X'*(Q0\X)+I))
+    l0 = M.sites[1].lik
+    σ2 = l0 isa GLik ? l0.σ^2 : 1.0
+    N = MultivariateNormal(zeros(n),Symmetric(X'*(Q0\X)+σ2*I))
     logpdf(N,y)
 end
 
@@ -221,6 +225,12 @@ i.e. `log p(x) = -.5 x'Q0 x + r0'x + Σᵢ log_dens(likᵢ, Aᵢx + offsetᵢ, y
 `Q0` keeps its own type, so sparse/diagonal prior precisions stay sparse.
 `x` may carry ForwardDiff duals, so `ForwardDiff.gradient(x -> logdensity(M, x), x0)`
 works.
+The only remaining constant is the base measure's: for the built-in
+(normalized) observation likelihoods, `log p(x, y) = logdensity(M, x) - logZ(Q0, r0)`
+and, with a fitted `G`, `logdensity(M, x) - log_ml(G)` is the normalized log
+posterior at `x`. A custom unnormalized likelihood adds its own constant,
+which the user tracks (see the convention note at the top of
+`src/likelihoods.jl`).
 """
 function logdensity(M::EPModel, x::AbstractVector)
     lq = -0.5 * dot(x, M.Q0 * x) + dot(M.r0, x)
