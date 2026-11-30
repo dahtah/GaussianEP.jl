@@ -7,8 +7,10 @@ using Logging, Random
     X = randn(rng, 4, 12)
     y = rand(rng, 12) .< 0.5
     M = glm_model(X, y, Logit())
+    # sparse-Q0 twin for backend=:sparse (a dense Q0 with :sparse now throws ArgumentError)
+    Ms = EPModel(sparse(M.Q0), M.sites)
     for backend in (:dense, :cholesky, :sparse)
-        G = EPApprox(M; backend=backend)
+        G = EPApprox(backend === :sparse ? Ms : M; backend=backend)
         st = G.state
         T = string(nameof(typeof(st)))          # DenseState / CholeskyState / SparseState
         # 2-arg show: type name + dim, no error
@@ -32,7 +34,7 @@ using Logging, Random
     # SparseState show must be getproperty-safe: marking the factor stale must
     # survive show (getproperty on :μ/:logdetQ would call ensure_fresh! and
     # refactorize, clearing the flag)
-    Gs = EPApprox(M; backend=:sparse)
+    Gs = EPApprox(Ms; backend=:sparse)
     sts = Gs.state
     sts.stale = true
     s = sprint(show, sts)

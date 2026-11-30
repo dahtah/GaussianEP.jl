@@ -13,7 +13,10 @@
         @test typeof(M.Q0) == typeof(Q0)
         G = ep(M)
         @test mean(G) ≈ Qstar\rstar atol=1e-8
-        @test cov(G) ≈ inv(Qstar) atol=1e-8
+        # public cov(G) on the sparse backend throws — materialize via the state
+        # accessor there (see test/sparse_state.jl "sparse-backend ergonomics")
+        Σ = G.state isa GaussianEP.SparseState ? Matrix(cov(G.state)) : cov(G)
+        @test Σ ≈ inv(Qstar) atol=1e-8
     end
 
     # rank-1 Gaussian sites

@@ -21,7 +21,7 @@ export QuadRule, GLMSites, Logit, PoisLik, PoisLikA, ep_glm,log_ml,se,logdensity
        takahashi_selected_inverse, takahashi_diag, selected_inverse, marginal_variances,
        Site, EPModel, EPApprox, ep, fit!, tilted_moments,
        IsingLik, GaussLik, RepulseLik, ConfineLik, LaplaceLik, SpikeSlabLik,
-       ProbitLik, HardSphere,
+       ProbitLik, HardSphere, BinomialLik,
        glm_model, ising_model, gas_model, sparse_lm, spike_slab_lm,
        gmrf_model, gmrf_1d, lgcp_model, lgcp_model_spde, matern_precision_2d,
        glm_regpath, glm_autotune,

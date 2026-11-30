@@ -15,6 +15,12 @@
 #                                        solves for CholeskyState)
 #   reset!(st, Q, r)                     replace (Q, r) wholesale (warm starts)
 #   mean(st), cov(st), logdet(st), quadform(st)   quadform = r'Σr = r'μ
+#
+# NB: on SparseState, `cov(st) = st.Σ` serves Σ from the CHOLMOD factor and
+# materializes the DENSE inverse (O(p³) time, O(p²) memory) — read-only
+# external use. The public `cov(G::EPApprox)` therefore refuses on that
+# backend and points to var(G)/se(G) (cheap: Takahashi) and to this accessor
+# (src/ep.jl); the cheap marginal variances are `marginal_variances(st)`.
 #   logZ(st)                              log ∫ exp(-.5 x'Qx + r'x) dx
 #
 # SparseState (scenario 3B of linear_algebra.md, everything sparse — Ising /
@@ -45,12 +51,11 @@
 # the regularisation path without rebuilding the model or the EPApprox.
 #
 # DenseState implements the interface for a full (dense) Q via rank-d Woodbury
-# updates — the "Q is a full matrix" case. The constructor EPState(Q0, r0) is the
-# dispatch hook for the sparse case: today sparse/diagonal Q0 fall back to the
-# dense state (correct, just not yet exploiting sparsity); later add
-#   EPState(Q0::SparseMatrixCSC, r0) = SparseState(Q0, r0)   (linear_algebra.md §3B)
-# and a sparse+low-rank backend for sparse Q0 with dense sites (§3A), without
-# touching the EP loop.
+# updates — the "Q is a full matrix" case. The constructor EPState(Q0, r0;
+# backend) is the dispatch hook for the backends: sparse Q0 (SparseMatrixCSC,
+# or Diagonal) defaults to SparseState under :auto and also accepts :sparse,
+# while a DENSE Q0 with backend=:sparse is rejected with an ArgumentError (a
+# dense Q0 would give Q a full sparsity pattern — use :auto/:dense there).
 
 abstract type AbstractEPState end
 
@@ -67,9 +72,18 @@ end
 # backend=:auto (default) -> SparseState for sparse Q0, DenseState otherwise;
 # :dense -> DenseState (Woodbury), :cholesky -> CholeskyState (exact rank-1
 # lowrankupdate!/lowrankdowndate! on the factor, no drift), :sparse -> SparseState.
-EPState(Q0::AbstractMatrix, r0::AbstractVector; backend::Symbol=:auto) =
-    backend === :cholesky ? CholeskyState(Q0, r0) :
-    backend === :sparse ? SparseState(Q0, r0) : DenseState(Q0, r0)
+# TRAP GUARD: backend=:sparse with a DENSE Q0 used to be silently accepted —
+# sparse(Q0) of a dense matrix keeps all p² entries, so Q would get a full
+# sparsity pattern and the CHOLMOD backend would be strictly slower than the
+# dense one for no benefit. Reject it here (SparseMatrixCSC and Diagonal Q0
+# have their own, more specific methods below and remain allowed with :sparse).
+function EPState(Q0::AbstractMatrix, r0::AbstractVector; backend::Symbol=:auto)
+    backend === :sparse && throw(ArgumentError(
+        "backend=:sparse requires a sparse Q0 (SparseMatrixCSC or Diagonal), got $(typeof(Q0)). " *
+        "A dense Q0 gives Q a full sparsity pattern, so the sparse CHOLMOD backend would be " *
+        "strictly slower than the dense one. Use backend=:auto (the default) or backend=:dense instead."))
+    return backend === :cholesky ? CholeskyState(Q0, r0) : DenseState(Q0, r0)
+end
 EPState(Q0::SparseMatrixCSC, r0::AbstractVector; backend::Symbol=:auto) =
     backend === :dense ? DenseState(Q0, r0) :
     backend === :cholesky ? CholeskyState(Q0, r0) : SparseState(Q0, r0)

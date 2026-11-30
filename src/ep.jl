@@ -79,7 +79,10 @@ end
 EP approximation of an `EPModel`: natural parameters `Q = Q0 + Σᵢ Aᵢ'QᵢAᵢ`,
 `r = r0 + Σᵢ Aᵢ'rᵢ` with per-site precisions `Qi`, plus the Gaussian state
 `Σ = Q⁻¹`, `μ = Σr` held in `G.state` (an `AbstractEPState`, `DenseState` for
-a full `Q`). Constructed empty; run `fit!` (or `ep`) to converge.
+a full `Q`, `SparseState` for a sparse `Q0`). Constructed empty; run `fit!`
+(or `ep`) to converge. The `backend` keyword selects the state backend
+(`:auto` default; `:sparse` requires a sparse or `Diagonal` `Q0` — a dense
+`Q0` with `backend=:sparse` throws an `ArgumentError`, use `:auto`/`:dense`).
 """
 mutable struct EPApprox{T,M<:EPModel}
     model :: M
@@ -101,7 +104,46 @@ function Base.getproperty(G::EPApprox, s::Symbol)
 end
 
 Statistics.mean(G::EPApprox) = mean(G.state)
-Statistics.cov(G::EPApprox) = cov(G.state)
+
+"""
+    cov(G::EPApprox)
+
+Posterior covariance matrix `Σ = Q⁻¹` of the EP approximation.
+
+On the `:dense` and `:cholesky` backends this returns the `Matrix` `Σ` directly.
+On the **sparse** backend (`G.state isa SparseState`) `cov(G)` throws an
+`ArgumentError`: the state keeps a CHOLMOD factor of `Q`, not a dense `Σ`, and
+silently materializing the full inverse costs O(p³) time and O(p²) memory —
+the very thing the sparse backend exists to avoid. Use instead
+
+- `var(G)` / `se(G)` — marginal variances / standard errors, cheap on every
+  backend (on sparse: Takahashi selected inversion on the cached factor, no
+  dense inverse);
+- `Matrix(cov(G.state))` (equivalently `G.Σ`) — if you really need the full
+  `p×p` covariance, materialize it explicitly from the state accessor
+  (`Statistics.cov(st::SparseState)` still works and serves `Σ` from the
+  factor).
+"""
+Statistics.cov(G::EPApprox) = _cov_approx(G.state)
+_cov_approx(st::AbstractEPState) = cov(st)   # DenseState / CholeskyState: the Matrix Σ
+function _cov_approx(st::SparseState)        # sparse backend: never materialize Σ silently
+    throw(ArgumentError(
+        "cov(G) on the sparse backend (G.state isa SparseState): the state keeps a CHOLMOD " *
+        "factor of Q, not a dense Σ — materializing the full covariance Q⁻¹ densely costs " *
+        "O(p³) time and O(p²) memory. Use var(G) or se(G) for the cheap marginal variances / " *
+        "standard errors (Takahashi selected inversion), or Matrix(cov(G.state)) (≡ G.Σ) to " *
+        "explicitly materialize the full p×p covariance matrix."))
+end
+
+"""
+    var(G::EPApprox)
+
+Marginal variances `diag(Σ)` of the EP approximation — cheap on every backend:
+on the sparse backend they come from Takahashi selected inversion
+(`takahashi_diag` on the cached CHOLMOD factor), not from a dense inverse.
+For the full covariance matrix see `cov(G)` (on the sparse backend that means
+`Matrix(cov(G.state))`).
+"""
 Statistics.var(G::EPApprox) = marginal_variances(G.state)
 marginal_variances(G::EPApprox) = marginal_variances(G.state)
 """
@@ -109,7 +151,9 @@ marginal_variances(G::EPApprox) = marginal_variances(G.state)
 
 Standard errors of the posterior mean: `sqrt.(marginal_variances(G))`. On the
 sparse backend the marginal variances come from Takahashi selected inversion
-(`takahashi_diag`), not from a dense inverse.
+(`takahashi_diag`), not from a dense inverse — so `se(G)` (like `var(G)`) is
+cheap there, while `cov(G)` throws an `ArgumentError` (materialize the full
+matrix explicitly with `Matrix(cov(G.state))` if you really need it).
 """
 se(G::EPApprox) = sqrt.(marginal_variances(G))
 dim(G::EPApprox) = dim(G.state)
@@ -1044,7 +1088,12 @@ sync points for sparse). Note the mean alone can be stationary in symmetric
 models — use `:strict` there.
 `backend=:dense` (default) uses the Woodbury `DenseState`; `backend=:cholesky`
 uses `CholeskyState` — exact rank-1 `lowrankupdate!`/`lowrankdowndate!` on the
-Cholesky factor of Q, no Woodbury drift (`src/state.jl`).
+Cholesky factor of Q, no Woodbury drift (`src/state.jl`). `backend=:sparse`
+uses `SparseState` (cached CHOLMOD factor + Takahashi marginal variances) and
+requires a sparse or `Diagonal` `Q0`: with a dense `Q0` it throws an
+`ArgumentError` (a dense `Q0` would give `Q` a full sparsity pattern) — use
+`backend=:auto`/`:dense` there. On the sparse backend `cov(G)` also throws
+(Σ is not kept densely); use `var(G)`/`se(G)` or `Matrix(cov(G.state))`.
 `batch=B` (default 0 = off) uses mini-batch (block Gauss-Seidel) sweeps: sites
 are split into batches of size `B`, each batch's proposals are computed in
 parallel against the current state and applied serially before the next batch

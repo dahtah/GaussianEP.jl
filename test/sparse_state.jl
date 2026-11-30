@@ -75,7 +75,9 @@ end
     @test maximum(abs.(mean(Gs) .- mean(Gc))) < 1e-8
     @test abs(log_ml(Gs) - log_ml(Gd)) < 1e-8
     @test abs(log_ml(Gs) - log_ml(Gc)) < 1e-8
-    @test maximum(abs.(cov(Gs) .- cov(Gd))) < 1e-6
+    # public cov(G) throws on the sparse backend — materialize via the state
+    # accessor instead (see the "sparse-backend ergonomics" testset below)
+    @test maximum(abs.(Matrix(cov(Gs.state)) .- cov(Gd))) < 1e-6
     # posterior mean tracks the latent field (better than the prior mean 0)
     @test dot(mean(Gs), xtrue) > 0.5 * dot(xtrue, xtrue) / p * p / 10
     # parallel (batched) path on the sparse backend matches sequential
@@ -154,4 +156,56 @@ end
             @test maximum(abs.(mean(Gp) .- mean(Gd))) < 1e-4
         end
     end
+end
+
+@testset "sparse-backend ergonomics: dense Q0 + :sparse throws; cov(G) on SparseState" begin
+    rng = MersenneTwister(21)
+    # (1) backend=:sparse with a DENSE Q0 is rejected with an informative ArgumentError
+    p, n = 8, 30
+    X = randn(rng, p, n)
+    y = rand(rng, n) .< 0.5
+    M = glm_model(X, y, Logit(), 0.1)            # Q0 = τ*I as a full Matrix (dense)
+    @test M.Q0 isa Matrix{Float64}
+    @test_throws ArgumentError GaussianEP.EPState(M.Q0, M.r0; backend=:sparse)
+    @test_throws ArgumentError EPApprox(M; backend=:sparse)
+    err = try
+        ep(M; backend=:sparse, maxcycles=5, verbose=false)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    msg = sprint(showerror, err)
+    @test occursin("backend=:sparse", msg)
+    @test occursin(":auto", msg) && occursin(":dense", msg)   # tells the user what to use instead
+    # the same dense Q0 is fine with :auto / :dense / :cholesky
+    @test ep(M; backend=:auto, maxcycles=5, verbose=false).state isa GaussianEP.DenseState
+    @test ep(M; backend=:dense, maxcycles=5, verbose=false).state isa GaussianEP.DenseState
+    @test ep(M; backend=:cholesky, maxcycles=5, verbose=false).state isa GaussianEP.CholeskyState
+    # sparse or Diagonal Q0 remain allowed with backend=:sparse
+    @test GaussianEP.EPState(sparse(M.Q0), M.r0; backend=:sparse) isa GaussianEP.SparseState
+    Md = EPModel(Diagonal(0.1 .* ones(p)), M.sites)
+    @test EPApprox(Md; backend=:sparse).state isa GaussianEP.SparseState
+
+    # (2) public cov(G) on a SparseState throws a clear error; the state
+    # accessor and the cheap var(G)/se(G) paths are the alternatives
+    y2 = rand(rng, 60) .< 0.5
+    Ms = gmrf_1d(y2, Logit(); ρ=1.0)
+    Gs = ep(Ms; backend=:sparse, maxcycles=50, tol=1e-8, verbose=false)
+    Gd = ep(Ms; backend=:dense, maxcycles=50, tol=1e-8, verbose=false)
+    @test Gs.state isa GaussianEP.SparseState
+    @test_throws ArgumentError cov(Gs)
+    cerr = try cov(Gs); nothing catch e; e end
+    @test cerr isa ArgumentError
+    cmsg = sprint(showerror, cerr)
+    @test occursin("var(G)", cmsg) && occursin("se(G)", cmsg) && occursin("cov(G.state)", cmsg)
+    # internal state accessor still works and materializes the dense inverse
+    Σs = Matrix(cov(Gs.state))
+    @test Σs isa Matrix{Float64}
+    @test maximum(abs.(Σs .- cov(Gd))) < 1e-6
+    # cheap marginal paths (Takahashi) agree with the dense reference
+    @test maximum(abs.(var(Gs) .- diag(cov(Gd)))) < 1e-8
+    @test maximum(abs.(se(Gs) .- sqrt.(diag(cov(Gd))))) < 1e-8
+    # dense backend unchanged: cov(G) is the covariance Matrix
+    @test cov(Gd) isa Matrix{Float64}
 end

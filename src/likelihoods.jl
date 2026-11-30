@@ -108,6 +108,59 @@ function log_dens(bl::BernLik, f, y)
     return (y>0 ? log(p) : log(1-p))
 end
 
+#Binomial (k,n) outcome with user-specified inverse link, as ONE rank-1 site
+#per observation — no expansion into n Bernoulli sites (which is what
+#eval/latte/ep_grid.jl build_sites does, fine for tokyo's n≤2 but O(n) sites
+#for large n). log_dens below is the FULL pmf, including log C(n,k).
+"""
+    BinomialLik(invlink, k, n)
+
+Binomial observation `k ~ Binomial(n, p)` with `p = invlink(η)`, as a single
+rank-1 site (one site per observation, however large `n` — no expansion into
+`n` Bernoulli sites):
+
+    log_dens(BinomialLik(invlink, k, n), η, y)
+        = log C(n,k) + k·log p + (n−k)·log(1−p),    p = invlink(η)
+
+`y` is unused — the observation `(k, n)` is carried by the likelihood itself,
+so pass `nothing` (or the `(k, n)` tuple) as the site's `y`. Typical use:
+`Site(reshape(X[:,i], 1, p), nothing, BinomialLik(logistic, kᵢ, nᵢ))`.
+
+`log_dens` is the full pmf **including the binomial coefficient**, so the
+`log_ml` constant of this likelihood is 0: for a model whose sites are
+`BinomialLik`s, `log_ml(G)` is directly the EP estimate of `log p(y)` (up to
+the usual `log Z0` base-measure convention of `log_ml`), whereas the
+equivalent `n`-Bernoulli expansion (`BernLik`) drops `Σᵢ log C(nᵢ, kᵢ)`.
+Tilted moments go through the generic rank-1 quadrature path
+(`tilted_moments`, `src/moments.jl`), whose cost is O(1) in `n` (no analytic
+rule — none is clean for a binomial factor). On strongly informative
+large-`n` factors the tilted density is sharply peaked and Gauss–Hermite
+under-resolves it (as for any peaked factor): use `robust=true` (automatic
+trapezoid fallback) or `qr=trap_rule(L, N)`.
+"""
+struct BinomialLik{F} <: Likelihood
+    invlink :: F
+    k :: Int
+    n :: Int
+    function BinomialLik(invlink::F, k::Integer, n::Integer) where {F}
+        0 <= k <= n || throw(ArgumentError("need 0 ≤ k ≤ n, got k=$k, n=$n"))
+        n >= 1 || throw(ArgumentError("need n ≥ 1, got n=$n"))
+        new{F}(invlink, Int(k), Int(n))
+    end
+end
+
+function log_dens(bl::BinomialLik, f, y)
+    p = bl.invlink(f)
+    k, n = bl.k, bl.n
+    # log C(n,k); the k·log p and (n−k)·log(1−p) terms are skipped when their
+    # coefficient is 0, so p = 0 with k = 0 (resp. p = 1 with k = n) gives a
+    # finite value instead of 0·(−Inf) = NaN
+    ld = loggamma(n + 1) - loggamma(k + 1) - loggamma(n - k + 1)
+    k > 0 && (ld += k * log(p))
+    n > k && (ld += (n - k) * log1p(-p))
+    return ld
+end
+
 #Ising hard constraint: factor I(|η| = 1). Tilted moments are analytic
 #(see moments.jl), so quadrature is never called on this likelihood.
 """

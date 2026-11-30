@@ -58,7 +58,7 @@ end
     st = G.state
     @test st isa GaussianEP.SparseState
     mv = marginal_variances(G)
-    Σdense = cov(G)                      # dense inverse via st.Σ (small p)
+    Σdense = Matrix(cov(st))               # dense inverse via the state accessor (public cov(G) throws on SparseState, small p)
     @test mv ≈ diag(Σdense) atol = 1e-8
     @test se(G) ≈ sqrt.(diag(Σdense)) atol = 1e-8
     @test var(G) ≈ diag(Σdense) atol = 1e-8
