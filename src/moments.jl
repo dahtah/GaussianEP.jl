@@ -30,6 +30,11 @@ Ising, spike-and-slab), log-space Gauss–Hermite quadrature otherwise
 `smolyak_rule(level, d)` can be passed as `qr` — it is used as-is via
 `qr.grid` (signed Smolyak weights are handled). `stein=true` uses Stein's
 lemma + autodiff for rank 1; `power=α` gives moments of `f^α` (fractional EP).
+
+Sites with an offset (`Site(A, y, lik, off)`, η = A*x + off) need no special
+handling here: the EP core calls this function at the shifted cavity mean
+`m + off` with the same variance (analytic shift), so likelihoods with
+analytic rules keep them — the shift never forces a quadrature fallback.
 """
 function tilted_moments(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule; stein::Bool=false, power::Float64=1.0)
     _tilted_quad(Val(length(m)), lik, y, m, S, qr, stein, power)

@@ -49,7 +49,9 @@ function inclusion_probs(G::EPApprox)
     for (i, s) in enumerate(G.model.sites)
         if s.lik isa SpikeSlabLik
             cv = cavity(G, i, 1.0)
-            push!(pips, slab_weight(s.lik, cv.m[1], cv.S[1, 1]))
+            # cavity mean in η-space: the site acts on η = A*x + offset, so
+            # shift the ξ-space cavity mean by the offset
+            push!(pips, slab_weight(s.lik, cv.m[1] + s.offset, cv.S[1, 1]))
         end
     end
     pips

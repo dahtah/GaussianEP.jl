@@ -203,9 +203,10 @@ end
 # ---------------------------------------------------------------------------
 # Log-density of the MODEL (the target EP approximates), not of the EP
 # approximation. The model is
-#   p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏ᵢ fᵢ(Aᵢx),   fᵢ(η) = exp(log_dens(likᵢ, η, yᵢ)),
+#   p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏ᵢ fᵢ(Aᵢx + offsetᵢ),
+#   fᵢ(η) = exp(log_dens(likᵢ, η, yᵢ)),
 # so, up to an additive constant,
-#   log p(x) = -.5 x'Q0 x + r0'x + Σᵢ log_dens(likᵢ, Aᵢx, yᵢ).
+#   log p(x) = -.5 x'Q0 x + r0'x + Σᵢ log_dens(likᵢ, Aᵢx + offsetᵢ, yᵢ).
 # Q0 keeps its own type (Matrix / Diagonal / SparseMatrixCSC), so a sparse
 # prior precision is not densified. ForwardDiff-compatible: x may carry
 # duals, so ForwardDiff.gradient(x -> logdensity(M, x), x0) works.
@@ -214,8 +215,9 @@ end
     logdensity(M::EPModel, x::AbstractVector)
 
 Log-density of the model at `x`, up to an additive constant:
-`p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏ᵢ fᵢ(Aᵢx)` with `fᵢ(η) = exp(log_dens(likᵢ, η, yᵢ))`,
-i.e. `log p(x) = -.5 x'Q0 x + r0'x + Σᵢ log_dens(likᵢ, Aᵢx, yᵢ)`.
+`p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏ᵢ fᵢ(Aᵢx + offsetᵢ)` with
+`fᵢ(η) = exp(log_dens(likᵢ, η, yᵢ))`,
+i.e. `log p(x) = -.5 x'Q0 x + r0'x + Σᵢ log_dens(likᵢ, Aᵢx + offsetᵢ, yᵢ)`.
 `Q0` keeps its own type, so sparse/diagonal prior precisions stay sparse.
 `x` may carry ForwardDiff duals, so `ForwardDiff.gradient(x -> logdensity(M, x), x0)`
 works.
@@ -223,7 +225,7 @@ works.
 function logdensity(M::EPModel, x::AbstractVector)
     lq = -0.5 * dot(x, M.Q0 * x) + dot(M.r0, x)
     for s in M.sites
-        η = size(s.A, 1) == 1 ? (s.A * x)[1] : s.A * x   # scalar η for rank-1 sites
+        η = size(s.A, 1) == 1 ? (s.A * x)[1] + s.offset : s.A * x .+ s.offset   # η = A*x + offset
         lq += log_dens(s.lik, η, s.y)
     end
     return lq

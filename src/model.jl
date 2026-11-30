@@ -1,30 +1,44 @@
 # General product-structure models for EP:
-#   p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏_i f_i(A_i x),   x ∈ R^m
+#   p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏_i f_i(A_i x + offset_i),   x ∈ R^m
 # Each factor is a Site carrying a d×m matrix A_i with d small.
 
 abstract type AbstractSite end
 
 """
     Site(A, y, lik)
+    Site(A, y, lik, offset)
 
-Factor f_i(x) = exp(log_dens(lik, A*x, y)) with A a d×m matrix.
+Factor f_i(x) = exp(log_dens(lik, A*x + offset, y)) with A a d×m matrix and
+`offset` a scalar offset of the linear predictor η = A*x (default `0.0`;
+for rank-d sites the scalar broadcasts over the components of η).
 The rank d is a type parameter so that moment computation and site
 updates can dispatch on it.
+
+The offset is used to modify the linear predictor, a useful feature in certain
+cases (like Poisson models). 
 """
 struct Site{d,A,L,Y} <: AbstractSite
     A :: A      # d × m matrix
     y :: Y      # observation attached to the factor
     lik :: L    # likelihood, log_dens(lik, η, y) defined on R^d
+    offset :: Float64   # η = A*x + offset
 end
 
-Site(A::AbstractMatrix, y, lik) = Site{size(A,1),typeof(A),typeof(lik),typeof(y)}(A, y, lik)
+Site(A::AbstractMatrix, y, lik) = Site{size(A,1),typeof(A),typeof(lik),typeof(y)}(A, y, lik, 0.0)
+Site(A::AbstractMatrix, y, lik, offset::Real) = Site{size(A,1),typeof(A),typeof(lik),typeof(y)}(A, y, lik, Float64(offset))
+Site(A::AbstractMatrix, y, lik, offset::AbstractVector) =
+    throw(ArgumentError("Site offset must be a scalar (got a vector); for rank-d sites a scalar offset broadcasts over the components of η = A*x"))
 
-Base.show(io::IO, s::Site{d}) where d = print(io, "Site of rank $d, lik=$(typeof(s.lik))")
+function Base.show(io::IO, s::Site{d}) where d
+    print(io, "Site of rank $d, lik=$(typeof(s.lik))")
+    s.offset != 0 && print(io, ", offset=$(s.offset)")
+end
 
 """
     EPModel(Q0, sites; r0=zeros(m))
 
-Product-structure model p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏_i f_i(A_i x).
+Product-structure model p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏_i f_i(A_i x + offset_i)
+(site offsets default to 0).
 Q0 keeps its own type (Matrix, Diagonal, SparseMatrixCSC, ...), so sparse
 or diagonal prior precisions are stored without densification.
 """

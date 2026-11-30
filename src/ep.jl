@@ -4,6 +4,13 @@
 # (Q, r, Σ = Q⁻¹, μ = Σr, logdet Q) lives in an AbstractEPState backend
 # (src/state.jl): DenseState keeps a full Q and maintains Σ, μ, logdetQ by
 # rank-d Woodbury updates — no per-cycle re-inversion, online log_ml.
+#
+# Site offsets: site i is f_i(η_i) with η_i = A_i x + offset_i. Its natural
+# parameters (Qi, ri) are stored in ξ_i = A_i x space, so the state updates
+# (apply_site!, Woodbury, rebuild-from-sites) are unchanged; the offset
+# enters only where the likelihood is evaluated — the tilted moments are
+# computed at the cavity mean shifted by the offset, m + offset, with the
+# same cavity variance (analytic shift), and μt is shifted back by -offset.
 
 # Preallocated workspace threaded through `fit!` and the fused rank-1 hot
 # path: the per-site `Sa = Σa` matvec result and the Δμ convergence buffer
@@ -233,15 +240,17 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
         s = M.sites[i]
         A = s.A
         d = size(A, 1)
+        off = s.offset                 # η = A*x + off; site params live in ξ = A*x space
         if d == 1
-            # scalar init at the fixed unit cavity (m=0, S=I) — algebraically
+            # scalar init at the fixed unit cavity (m=0, S=I) in ξ-space, i.e.
+            # at (m=off, S=I) in η-space — algebraically
             # identical to the generic path below (Λc = pd_inv(I) = 1, λc = 0,
             # Qp = pd_inv(Σt) = 1/clamp(σ2,1e-12,Inf), psd_project of the 1×1
             # Qp-Λc = clamp(Qp-1, 0, Inf)) but without per-site small matrices
             # and 1×1 eigen decompositions (perf_alloc.md §2)
-            _, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, zero(T), one(T), qr, stein, power)
+            _, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, off, one(T), qr, stein, power)
             Qp = 1 / max(σ2t, 1e-12)
-            rp = Qp * μt
+            rp = Qp * (μt - off)       # back to ξ-space: μt is the η-space tilted mean
             qi = max(Qp - 1, zero(T))
             ri_i = rp
             Qi[i] = fill(qi, 1, 1)
@@ -259,13 +268,13 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
                 Qi[i][1, 1], ri[i][1] = applied
             end
         else
-            S = Symmetric(Matrix{T}(I, d, d))   # fixed unit cavity ...
-            mv = zeros(T, d)                    # ... at m = 0
-            z, lzt, μt, Σt = tilted_moments(s.lik, s.y, mv, S, qr, stein=stein, power=power)
+            S = Symmetric(Matrix{T}(I, d, d))   # fixed unit cavity in ξ-space ...
+            mv = zeros(T, d)                    # ... at m = 0 (η-space mean = off)
+            z, lzt, μt, Σt = tilted_moments(s.lik, s.y, mv .+ off, S, qr, stein=stein, power=power)
             Λc = pd_inv(S)
             λc = Λc * mv
             Qp = pd_inv(Symmetric(Σt))
-            rp = Qp * μt
+            rp = Qp * (μt .- off)               # back to ξ-space (μt is the η-space tilted mean)
             # site natural params are tilted minus cavity (absolute, not incremental)
             Qi[i] = psd_project(Symmetric(Qp - Λc))
             ri[i] = rp - λc
@@ -322,23 +331,24 @@ _has_analytic_rule(lik, power) = false
 # strongly informative factor), recompute with the trapezoid rule.
 function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64)
     s = G.model.sites[i]
+    off = s.offset                   # η = a'x + off; tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
     m1 = cv.m[1]; s2 = cv.S[1, 1]
     # NB: go through the tilted_moments dispatcher so analytic rules
     # (GLik, IsingLik, SpikeSlabLik, GaussLik) are used when available
-    z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1], [s2;;], qr, stein=stein, power=power)
-    if robust && !_has_analytic_rule(s.lik, power) && moment_disagreement(s.lik, s.y, m1, s2, qr) > robust_tol
-        z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1], [s2;;], trap_rule(8.0, 3201), stein=stein, power=power)
+    z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], qr, stein=stein, power=power)
+    if robust && !_has_analytic_rule(s.lik, power) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
+        z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], trap_rule(8.0, 3201), stein=stein, power=power)
     end
-    Qp = 1 / Σt[1, 1]; rp = Qp * μt[1]
+    Qp = 1 / Σt[1, 1]; rp = Qp * (μt[1] - off)   # ξ-space natural param (μt is the η-space mean)
     Λc = 1 / s2; λc = Λc * m1
     dQ = [Qp - Λc;;]; dr = [rp - λc]
     if power == 1.0
         lz = lzt + _logpart1(Λc, λc) - _logpart1(Qp, rp)
     else
         cv1 = cavity(G, i, 1.0)
-        _, lzt1, μt1, Σt1 = tilted_moments(s.lik, s.y, cv1.m, cv1.S, qr, stein=stein, power=1.0)
-        Qp1 = 1 / Σt1[1, 1]; rp1 = Qp1 * μt1[1]
+        _, lzt1, μt1, Σt1 = tilted_moments(s.lik, s.y, [cv1.m[1] + off], cv1.S, qr, stein=stein, power=1.0)
+        Qp1 = 1 / Σt1[1, 1]; rp1 = Qp1 * (μt1[1] - off)
         Λc1 = 1 / cv1.S[1, 1]; λc1 = Λc1 * cv1.m[1]
         lz = lzt1 + _logpart1(Λc1, λc1) - _logpart1(Qp1, rp1)
     end
@@ -416,6 +426,7 @@ end
 function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, robust::Bool, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
     s = G.model.sites[i]
     ws = G.ws
+    off = s.offset                   # η = a'x + off: tilted moments at cavity mean m+off, same variance
     if use_cache
         # cached-marginal mode (refresh > 0): the per-site marginal (m_i, s_i)
         # was computed at the last refresh — no solve per site, and the
@@ -462,16 +473,17 @@ function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Boo
     # marginal g when the cavity is much narrower than g (dense-X GLM: SNIS
     # reweighting from g shifted the EP fixed point by O(1) in logml). The
     # cache saves the solve/matvec per site, not the node remapping.
-    lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1, s2, qr, stein, 1.0)
+    lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1 + off, s2, qr, stein, 1.0)
     if use_cache
         # diagnostic only (ess_min > 0): ESS of the SNIS reweighting c/g at the
         # cached marginal — low ESS flags a strong-site / stale-cache regime
-        ws.marg_ess[i] = want_ess ? _tilted_moments_scalar_rw(s.lik, s.y, m1, s2, qr, ma, sa2, 1.0)[4] : NaN
+        # (nodes and reference marginal are both shifted to η-space by off)
+        ws.marg_ess[i] = want_ess ? _tilted_moments_scalar_rw(s.lik, s.y, m1 + off, s2, qr, ma + off, sa2, 1.0)[4] : NaN
     end
-    if robust && !_has_analytic_rule(s.lik, 1.0) && moment_disagreement(s.lik, s.y, m1, s2, qr) > robust_tol
-        lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1, s2, trap_rule(8.0, 3201), stein, 1.0)
+    if robust && !_has_analytic_rule(s.lik, 1.0) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
+        lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1 + off, s2, trap_rule(8.0, 3201), stein, 1.0)
     end
-    Qp = 1 / σ2t; rp = Qp * μt
+    Qp = 1 / σ2t; rp = Qp * (μt - off)   # ξ-space natural param (μt is the η-space tilted mean)
     dq = Qp - Λc; dr = rp - λc
     lz = lzt + _logpart1(Λc, λc) - _logpart1(Qp, rp)
     isfinite(lz) || (lz = 0.0)
@@ -521,8 +533,9 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
         return _site_update_1d(G, i, qr, stein, power, robust, robust_tol)
     end
     s = G.model.sites[i]
+    off = s.offset                   # η = A*x + off: tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
-    z, lzt, μt, Σt = _concrete_tm(tilted_moments(s.lik, s.y, cv.m, cv.S, qr, stein=stein, power=power))
+    z, lzt, μt, Σt = _concrete_tm(tilted_moments(s.lik, s.y, cv.m .+ off, cv.S, qr, stein=stein, power=power))
     if !isfinite(lzt) || !all(isfinite, μt) || !all(isfinite, Σt) || !all(isfinite, cv.m) || !all(isfinite, cv.S)
         # degenerate quadrature / drifted state: no-op site update (dQ = dr = 0,
         # lz = 0) instead of poisoning Q with garbage natural parameters
@@ -530,7 +543,7 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
         return (dQ=zeros(d, d), dr=zeros(d), lz=0.0)
     end
     Qp = pd_inv(Symmetric(Σt))
-    rp = Qp * μt
+    rp = Qp * (μt .- off)            # ξ-space natural param (μt is the η-space tilted mean)
     Λc = pd_inv(Symmetric(cv.S))
     λc = Λc * cv.m
     dQ = Qp - Λc
@@ -542,9 +555,9 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
         lz = lzt + safe_log_partition(Λc, λc) - safe_log_partition(Qp, rp)
     else
         cv1 = cavity(G, i, 1.0)
-        _, lzt1, μt1, Σt1 = _concrete_tm(tilted_moments(s.lik, s.y, cv1.m, cv1.S, qr, stein=stein, power=1.0))
+        _, lzt1, μt1, Σt1 = _concrete_tm(tilted_moments(s.lik, s.y, cv1.m .+ off, cv1.S, qr, stein=stein, power=1.0))
         Qp1 = pd_inv(Symmetric(Σt1))
-        rp1 = Qp1 * μt1
+        rp1 = Qp1 * (μt1 .- off)
         Λc1 = pd_inv(Symmetric(cv1.S))
         λc1 = Λc1 * cv1.m
         lz = lzt1 + safe_log_partition(Λc1, λc1) - safe_log_partition(Qp1, rp1)
