@@ -129,27 +129,46 @@ function _tilted_moments_1d(lik::Likelihood, y, m1::Real, s2::Real, qr::QuadRule
 end
 
 # scalar core of the rank-1 quadrature: returns (lz, μ, σ2) with no small
-# arrays — this is the EP hot path (perf_gap.md §7.1)
+# arrays — this is the EP hot path (perf_gap.md §7.1). The `_d` variant also
+# returns one-pass under-resolution diagnostics of the quadrature nodes
+# (ess, amax, reff, grange — see `_gh_underresolved` below), computed from the
+# same node values for ~zero extra cost: all Float64, no allocation.
 function _tm1_scalar(lik::Likelihood, y, m1::Real, s2::Real, qr::QuadRule, stein::Bool, power::Float64)
-    # two passes over the quadrature nodes, no intermediate arrays
+    t = _tm1_scalar_d(lik, y, m1, s2, qr, stein, power)
+    return (t[1], t[2], t[3])
+end
+
+function _tm1_scalar_d(lik::Likelihood, y, m1::Real, s2::Real, qr::QuadRule, stein::Bool, power::Float64)
+    # two passes over the quadrature nodes, no intermediate arrays; pass 1
+    # accumulates lz plus the log-range of the integrand g(η_k) = logw_k +
+    # power*log_dens(η_k) (gmax/gmin), pass 2 the moments plus ESS/amax and the
+    # range over weight-carrying nodes (a_k > 1e-8)
     sq = sqrt(s2)
-    lz = -Inf
+    lz = -Inf; gmax = -Inf; gmin = Inf
     @inbounds for j in eachindex(qr.x)
         lw = power*log_dens(lik, sq*qr.x[j] + m1, y) + qr.logw[j]
         lz = logaddexp(lz, lw)
+        lw > gmax && (gmax = lw)
+        lw < gmin && (gmin = lw)
     end
+    grange = gmax - gmin
     if !isfinite(lz)
         # all nodes have zero weight (e.g. cavity entirely inside a hard core):
-        # no information — fall back to the cavity moments
-        return (-Inf, m1, s2)
+        # no information — fall back to the cavity moments (diagnostics say
+        # "degenerate": ess = 0, grange = Inf)
+        return (-Inf, m1, s2, 0.0, 1.0, Inf, Inf)
     end
     if stein
         # Stein's lemma: E[f η] = m Z + s² E[f'],  E[f η²] = (m²+s²) Z + 2m s² E[f'] + s⁴ E[f''],
         # with f' = f (log f)' and f'' = f ((log f)'' + ((log f)')²), all on the same nodes
-        Efg = 0.0; Efgg = 0.0
+        Efg = 0.0; Efgg = 0.0; sa = 0.0; amax = 0.0; geffmin = Inf
         @inbounds for j in eachindex(qr.x)
             x = sq*qr.x[j] + m1
-            a = exp(power*log_dens(lik, x, y) + qr.logw[j] - lz)
+            lw = power*log_dens(lik, x, y) + qr.logw[j]
+            a = exp(lw - lz)
+            a > amax && (amax = a)
+            sa += a*a
+            a > 1e-8 && lw < geffmin && (geffmin = lw)
             g1 = power*ForwardDiff.derivative(η -> log_dens(lik, η, y), x)
             g2 = power*ForwardDiff.derivative(η -> ForwardDiff.derivative(ξ -> log_dens(lik, ξ, y), η), x)
             Efg += a*g1
@@ -158,26 +177,34 @@ function _tm1_scalar(lik::Likelihood, y, m1::Real, s2::Real, qr::QuadRule, stein
         μ = m1 + s2*Efg
         σ2raw = (m1^2 + s2) + 2*m1*s2*Efg + s2^2*Efgg - μ^2
     else
-        μ = 0.0; m2 = 0.0
+        μ = 0.0; m2 = 0.0; sa = 0.0; amax = 0.0; geffmin = Inf
         @inbounds for j in eachindex(qr.x)
             x = sq*qr.x[j] + m1
-            a = exp(power*log_dens(lik, x, y) + qr.logw[j] - lz)
+            lw = power*log_dens(lik, x, y) + qr.logw[j]
+            a = exp(lw - lz)
+            a > amax && (amax = a)
+            sa += a*a
+            a > 1e-8 && lw < geffmin && (geffmin = lw)
             μ += a*x
             m2 += a*x*x
         end
         σ2raw = m2 - μ^2
     end
+    ess = 1/sa
+    reff = gmax - geffmin   # log-range over weight-carrying nodes (a_k > 1e-8)
     if !(σ2raw > 1e-11)
         # degenerate quadrature: a single node carries (essentially) all the
         # weight, so the raw tilted variance underflows. The quadrature then
         # carries NO information about the factor — return the CAVITY moments
         # (=> site update dQ = dr = 0) instead of letting the variance floor
         # produce σ2 = 1e-12, i.e. site precision Qp = 1e12, which poisons Q
-        # (pois_stability.md §5a; status.md open question 8).
-        return (lz, m1, s2)
+        # (pois_stability.md §5a; status.md open question 8). The diagnostics
+        # are still returned: ess ≈ 1 / amax ≈ 1 flag this case to the
+        # robust=:adaptive ladder, which recomputes proper moments.
+        return (lz, m1, s2, ess, amax, reff, grange)
     end
     σ2 = max(σ2raw, 1e-12)   # last-resort floor for a genuine tiny variance
-    (lz, μ, σ2)
+    (lz, μ, σ2, ess, amax, reff, grange)
 end
 
 # --- scalar analytic tilted moments for rank-1 sites ---
@@ -295,7 +322,24 @@ function _tilted_moments_scalar(lik::Likelihood, y, m1::Real, s2::Real, qr::Quad
     qr.grid === nothing || throw(ArgumentError("sparse-grid rule (smolyak_rule(level, d≥2)) used on a rank-1 site; use smolyak_rule(level, 1) for rank-1 sites"))
     a = _tm1_analytic(lik, y, m1, s2, power)
     a !== nothing && return a
-    _tm1_scalar(lik, y, m1, s2, qr, stein, power)
+    t = _tm1_scalar_d(lik, y, m1, s2, qr, stein, power)
+    (t[1], t[2], t[3])
+end
+
+# same, but also returns the one-pass under-resolution diagnostics of the
+# quadrature nodes: (lz, μ, σ2, ess, amax, reff, grange). Analytic rules give
+# NaN diagnostics (they never need a fallback). Used by robust=:adaptive.
+function _tilted_moments_scalar_diag(lik::Likelihood, y, m1::Real, s2::Real, qr::QuadRule, stein::Bool, power::Float64)
+    qr.grid === nothing || throw(ArgumentError("sparse-grid rule (smolyak_rule(level, d≥2)) used on a rank-1 site; use smolyak_rule(level, 1) for rank-1 sites"))
+    a = _tm1_analytic(lik, y, m1, s2, power)
+    a !== nothing && return (a[1], a[2], a[3], NaN, NaN, NaN, NaN)
+    _tm1_scalar_d(lik, y, m1, s2, qr, stein, power)
+end
+
+# rank-1 quadrature with diagnostics, NamedTuple form (used by _site_update_1d)
+function _tilted_moments_1d_diag(lik::Likelihood, y, m1::Real, s2::Real, qr::QuadRule, stein::Bool, power::Float64)
+    lz, μ, σ2, ess, amax, reff, grange = _tilted_moments_scalar_diag(lik, y, m1, s2, qr, stein, power)
+    (z=exp(lz), lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1), ess=ess, amax=amax, reff=reff, grange=grange)
 end
 
 
@@ -444,6 +488,168 @@ function moment_disagreement(lik::Likelihood, y, m::Real, s2::Real, qr::QuadRule
     a = _tilted_moments_1d(lik, y, m, s2, qr, false, 1.0)
     b = _tilted_moments_1d(lik, y, m, s2, trap_rule(L, N), false, 1.0)
     max(abs(a.lz - b.lz), abs(a.μ[1] - b.μ[1]), abs(a.Σ[1,1] - b.Σ[1,1]))
+end
+
+# ===========================================================================
+# One-pass under-resolution detector + cheap adaptive fallback ladder
+# (robust=:adaptive in ep/fit!). Principle: near an EP fixed point all tilted
+# moments are computable with few Gauss–Hermite nodes, so the fallback should
+# fire only on genuinely under-resolved cavities — and then cost O(tens of
+# log_dens evals), not the fixed 3201-node trapezoid of robust=true.
+#
+# DETECTOR (free, from the node values already computed in _tm1_scalar_d):
+# with log-space weights w_k ∝ exp(g_k), g_k = logw_k + α·log_dens(η_k, y):
+#   ess    = (Σw)²/Σw²                effective sample size of the nodes
+#   amax   = max_k w_k/Σw             single-node weight share
+#   reff   = log-range of g over weight-carrying nodes (a_k > 1e-8)
+#   grange = log-range of g over ALL nodes
+# under-resolved iff  ess < max(2, 0.1·k)  OR  amax ≥ 0.45  OR  reff > 25
+#                    OR  grange > 150·max(1, k/20)          (k = node count)
+# Thresholds tuned on real cases (eval/probe_detector*.jl): on converged
+# logit/Poisson GLMs at k=20 and k=40 (200–300 sites) the statistics stay at
+# ess ≥ 3.3, amax ≤ 0.37, reff ≤ 18.5, grange ≤ 231 → never fires; on the
+# degenerate weak-prior cavities of pois_stability.md (wide cavity, GH nodes
+# miss the likelihood peak) ess ≈ 1, amax ≈ 1 and/or grange ~ 1e29+ → fires.
+# ===========================================================================
+
+"""
+    _gh_underresolved(ess, amax, reff, grange, k)
+
+One-pass under-resolution detector for a rank-1 quadrature rule with `k`
+nodes, from the log-space tilted weights computed on the GH nodes (see
+`_tm1_scalar_d`): `ess` = effective sample size, `amax` = largest node weight,
+`reff` = log-range of the integrand over weight-carrying nodes,
+`grange` = log-range over all nodes. True when the rule cannot resolve the
+tilted density (single dominant node, or a peak/transition narrower than the
+node spacing). See the block comment above for the threshold rationale.
+"""
+_gh_underresolved(ess::Real, amax::Real, reff::Real, grange::Real, k::Int) =
+    (ess < max(2.0, 0.1*k)) || (amax >= 0.45) || (reff > 25.0) ||
+    (grange > 150.0*max(1.0, k/20.0))
+
+# log of the tilted integrand incl. the cavity normaliser:
+#   g(η) = α·log_dens(lik, η, y) − (η−m)²/(2s2) − ½log(2π s2)
+_tilted_g(lik::Likelihood, y, m::Real, s2::Real, power::Float64, η::Real) =
+    power*log_dens(lik, η, y) - 0.5*((η - m)^2/s2 + log(2π*s2))
+
+# tilted mode η* and width w = 1/√(−g''(η*)) by safeguarded Newton (Newton step
+# with bisection fallback) on g'(η) = α·ℓ'(η) − (η−m)/s2 over the quadrature
+# range [m−L√s2, m+L√s2]; ForwardDiff derivatives of log_dens. Returns
+# (η*, w, ℓ''(η*)) or nothing (no interior mode / non-differentiable).
+function _tilted_mode_1d(lik::Likelihood, y, m::Real, s2::Real, power::Float64; L::Real=8.0, tol::Float64=1e-9, maxit::Int=40)
+    s = sqrt(s2); lo = m - L*s; hi = m + L*s
+    ℓ1(η) = power*ForwardDiff.derivative(ξ -> log_dens(lik, ξ, y), η)
+    h(η) = ℓ1(η) - (η - m)/s2
+    hlo = h(lo); hhi = h(hi)
+    # ±Inf is fine for the bracketing signs (e.g. Poisson: −e^η at the right
+    # edge); only NaN (non-differentiable log_dens) bails
+    (isnan(hlo) || isnan(hhi) || !(hlo > 0 && hhi < 0)) && return nothing
+    η = clamp(m, lo, hi)
+    for _ in 1:maxit
+        hh = h(η)
+        abs(hh) < tol && break
+        ℓ2 = power*ForwardDiff.derivative(ξ -> ForwardDiff.derivative(ζ -> log_dens(lik, ζ, y), ξ), η)
+        g2 = ℓ2 - 1/s2
+        ηn = g2 < -1e-300 ? η - hh/g2 : NaN
+        if isfinite(ηn) && lo < ηn < hi
+            η = ηn
+        else
+            hh > 0 ? (lo = η) : (hi = η)
+            η = 0.5*(lo + hi)
+        end
+    end
+    ℓ2 = power*ForwardDiff.derivative(ξ -> ForwardDiff.derivative(ζ -> log_dens(lik, ζ, y), ξ), η)
+    g2 = ℓ2 - 1/s2
+    g2 < 0 || return nothing
+    (η, 1/sqrt(-g2), ℓ2)
+end
+
+# rung a: adaptive quadrature (QuadGK) of the VECTOR integrand
+# [1, η, η²]·exp(g(η)−gm) over the cavity range [m−L√s2, m+L√s2]. When the
+# tilted mode (η*, w) is known, the range is split into [a, η*−Lw],
+# [η*−Lw, η*+Lw], [η*+Lw, b] so the (possibly narrow) peak sits INSIDE a
+# narrow segment where Gauss–Kronrod resolves it, instead of at a segment
+# edge or buried in a wide one. One call gives z, E[η], E[η²] → (lz, μ, σ2).
+# gm shifts the integrand (estimated exactly at the mode/mean — never from
+# the GH nodes, which may have missed the peak). Returns nothing on failure.
+function _quadgk_moments_1d(lik::Likelihood, y, m::Real, s2::Real, power::Float64, gm::Real, mode;
+                            L::Real=8.0, rtol::Float64=1e-9)
+    s = sqrt(s2); a = m - L*s; b = m + L*s
+    gfun(η) = _tilted_g(lik, y, m, s2, power, η)
+    f(η) = begin
+        d = gfun(η) - gm
+        d > 0.0 ? exp(min(d, 700.0)) : (d > -745.0 ? exp(d) : 0.0)
+    end
+    vf(η) = (e = f(η); SVector(e, e*η, e*η*η))
+    pts = if mode !== nothing
+        ηs, w = mode
+        c1 = clamp(ηs - L*w, a, b); c2 = clamp(ηs + L*w, a, b)
+        c1 < c2 ? (a, c1, c2, b) : (a, b)
+    else
+        (a, b)
+    end
+    val, err = quadgk(vf, pts...; rtol=rtol, atol=1e-300)
+    I0, I1, I2 = val
+    (isfinite(I0) && I0 > 0 && err[1] < 1e-6*max(1.0, abs(I0))) || return nothing
+    lz = gm + log(I0); μ = I1/I0; σ2 = I2/I0 - μ*μ
+    (isfinite(lz) && isfinite(μ) && σ2 > 0) || return nothing
+    (lz, μ, σ2)
+end
+
+# rung b: small fixed trapezoid grid (N nodes) centered on the tilted MODE
+# η*, width w from −g''(η*) — for log-concave likelihood-dominated cavities
+# (wide cavity: the GH nodes at the cavity mean miss the likelihood peak,
+# pois_stability.md). Trapezoid over [η*−Lw, η*+Lw] of exp(g) directly.
+function _trap_moments_mode_1d(lik::Likelihood, y, m::Real, s2::Real, power::Float64, ηs::Real, w::Real;
+                               L::Real=8.0, N::Int=65)
+    a = ηs - L*w; b = ηs + L*w
+    ηv = collect(range(a, b, N))
+    h = (b - a)/(N - 1)
+    g = [_tilted_g(lik, y, m, s2, power, η) for η in ηv]
+    lw = g .+ log(h)
+    lw[1] -= log(2); lw[N] -= log(2)      # trapezoid endpoint halving
+    lz = logsumexp(lw)
+    isfinite(lz) || return nothing
+    a_ = exp.(lw .- lz)
+    μ = dot(a_, ηv); m2 = dot(a_, ηv .^ 2)
+    σ2 = m2 - μ*μ
+    (isfinite(μ) && σ2 > 1e-14) || return nothing
+    (lz, μ, σ2)
+end
+
+# The fallback ladder, entered only when _gh_underresolved fires. Returns
+# (lz, μ, σ2) — with lz from the BEST available computation, so log_ml stays
+# honest (G.status/:spurious relies on it). Rungs:
+#   a. adaptive quadgk of the vector integrand [1,η,η²]·exp(g(η)−gm) over the
+#      cavity range [m−L√s2, m+L√s2], SPLIT AT THE TILTED MODE when known so
+#      a peak narrower than the cavity cannot be missed (general; measured
+#      exact to ~1e-12 on the degenerate weak-prior Poisson cavities);
+#   b. mode-centered 65-node trapezoid grid, width from −g''(η*) — the
+#      deterministic backup for log-concave likelihood-dominated cavities
+#      (weak prior: GH nodes at the cavity mean miss the likelihood peak,
+#      pois_stability.md) when quadgk fails (e.g. non-finite error estimate);
+#   c. last resort: quadratic (2nd-order Taylor at the cavity mean) moments,
+#      precision clamped positive — a sane update direction, never poisons Q.
+function _adaptive_fallback_1d(lik::Likelihood, y, m::Real, s2::Real, power::Float64;
+                               L::Real=8.0, Ngrid::Int=65, rtol::Float64=1e-9)
+    mode = _tilted_mode_1d(lik, y, m, s2, power; L=L)
+    # shift estimate for quadgk: exact g at the mode and at the cavity mean
+    # (never from the GH nodes — they may have missed the peak)
+    gm = _tilted_g(lik, y, m, s2, power, m)
+    mode !== nothing && (gm = max(gm, _tilted_g(lik, y, m, s2, power, mode[1])))
+    # rung a: adaptive quadgk (segmented around the mode when known)
+    if isfinite(gm)
+        r = _quadgk_moments_1d(lik, y, m, s2, power, gm, mode; L=L, rtol=rtol)
+        r !== nothing && return r
+    end
+    # rung b: mode-centered trapezoid grid
+    if mode !== nothing
+        r = _trap_moments_mode_1d(lik, y, m, s2, power, mode[1], mode[2]; L=L, N=Ngrid)
+        r !== nothing && return r
+    end
+    # rung c: quadratic moments at the cavity mean (precision clamped > 0)
+    lz, μ, σ2 = _quadratic_moments_scalar(lik, y, m, s2, power)
+    (lz, μ, max(σ2, 1e-12))
 end
 
 # ===========================================================================

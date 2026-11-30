@@ -103,6 +103,7 @@ mutable struct EPApprox{T,M<:EPModel}
     logz :: Vector{T}
     logZ0 :: T    # log partition of the base measure, cached at construction
     lastδ :: T    # final convergence residual of the last fit! call
+    status :: Symbol  # :unfit | :converged | :maxcycles | :spurious | :diverged — set by fit!
     ws :: EPWorkspace{T}   # preallocated buffers for the fit! hot path (perf_alloc.md)
 end
 
@@ -171,7 +172,7 @@ dim(G::EPApprox) = dim(G.state)
 nsites(G::EPApprox) = nsites(G.model)
 
 function Base.show(io::IO, G::EPApprox)
-    print(io, "EPApprox in dim $(dim(G)) with $(nsites(G)) sites, lastδ=$(G.lastδ), state: ")
+    print(io, "EPApprox in dim $(dim(G)) with $(nsites(G)) sites, lastδ=$(G.lastδ), status=$(G.status), state: ")
     show(io, G.state)   # compact one-line show of the state backend (src/state.jl)
 end
 
@@ -209,16 +210,27 @@ end
 # question 8; root cause in pois_stability.md). The unit cavity keeps the init
 # nodes within ±7.6·√d with spacing ~0.7·√d. The init is only a starting
 # point — the EP fixed point is unchanged.
-function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature)
+# Allocate the EPApprox shell (state + workspace + empty site parameters)
+# WITHOUT running the site init — used by `warm_start` (src/regpath.jl) to
+# transplant the site parameters of a (converged) approximation onto a new
+# model, e.g. the next point of a hyperparameter grid.
+function _alloc_approx(M::EPModel, ::Type{T}, backend::Symbol) where T
     n = nsites(M)
     st = EPState(M.Q0, M.r0; backend=backend)
     Qi = Vector{Matrix{T}}(undef, n)
     ri = Vector{Vector{T}}(undef, n)
+    ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}())
+    logZ0 = T(safe_log_partition(M.Q0, M.r0))   # cached: log_ml is O(p) (perf_gap.md §7.4); sparse Q0 via CHOLMOD, not densified
+    return EPApprox{T,typeof(M)}(M, st, Qi, ri, zeros(T, n), logZ0, T(Inf), :unfit, ws)
+end
+
+function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature)
+    G = _alloc_approx(M, T, backend)
+    st = G.state
     # function barrier: inside _init_sites! the state is concretely typed
     # (dispatch on the runtime type), so apply_site!/Σa are static and the
     # per-site init does not box through the abstract AbstractEPState field
     # (perf_alloc.md §3)
-    ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}())
     # SparseState: freeze the factor for the whole init — one refactorization
     # instead of one per site (each rank-1 update marks the factor stale, and
     # ensure_fresh! would refactor per site otherwise: O(n) refactors, the
@@ -229,14 +241,13 @@ function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, pow
         st.jacobi = true
         freeze!(st)
     end
-    _init_sites!(st, M, qr, stein, power, Qi, ri, ws, T, moments)
+    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments)
     if st isa SparseState
         thaw!(st)                    # folds all init updates in: one refactor
         st.jacobi = false
     end
     sync!(st)
-    logZ0 = T(safe_log_partition(M.Q0, M.r0))   # cached: log_ml is O(p) (perf_gap.md §7.4); sparse Q0 via CHOLMOD, not densified
-    EPApprox{T,typeof(M)}(M, st, Qi, ri, zeros(T, n), logZ0, T(Inf), ws)
+    return G
 end
 
 function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature) where {ST<:AbstractEPState, T}
@@ -332,15 +343,32 @@ _has_analytic_rule(::HardSphere, power) = true
 _has_analytic_rule(::ProbitLik, power) = power == 1.0
 _has_analytic_rule(lik, power) = false
 
+# normalize the public `robust` keyword to a mode symbol:
+#   false/:off  — no fallback (default)
+#   true/:trap  — legacy behavior: moment_disagreement vs a trap_rule(8,801),
+#                 recompute with trap_rule(8,3201) when it exceeds robust_tol
+#   :adaptive   — one-pass detector on the GH nodes (_gh_underresolved, free)
+#                 + cheap fallback ladder (_adaptive_fallback_1d: quadgk /
+#                 mode-centered grid / quadratic moments)
+_robust_mode(r::Bool) = r ? :trap : :off
+function _robust_mode(r::Symbol)
+    r === :off || r === :trap || r === :adaptive ||
+        throw(ArgumentError("robust must be a Bool or one of :off, :trap, :adaptive (got :$r)"))
+    return r
+end
+
 # rank-1 fast path: scalar cavity arithmetic, no small-matrix allocations.
-# robust=true: if the GH rule and the trapezoid rule disagree on the tilted
+# rmode=:trap: if the GH rule and the trapezoid rule disagree on the tilted
 # moments by more than robust_tol (under-resolved cavity: kinked/bounded/
 # strongly informative factor), recompute with the trapezoid rule.
-# moments=:quadratic: quadratic site update — moments of the 2nd-order
-# Taylor expansion of the tilted log-density at the CAVITY MEAN
-# (cavity_quadratic_moments, src/moments.jl; site precision −α·∇²log fᵢ(m),
-# quasi-Newton), no quadrature involved.
-function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64, moments::Symbol=:quadrature)
+# rmode=:adaptive: one-pass under-resolution detector on the GH nodes (free —
+# the node values are already computed); on a flag, recompute with the cheap
+# adaptive ladder (quadgk / mode-centered grid / quadratic moments, tens of
+# evals instead of 3201 nodes). moments=:quadratic: quadratic site update —
+# moments of the 2nd-order Taylor expansion of the tilted log-density at the
+# CAVITY MEAN (cavity_quadratic_moments, src/moments.jl; site precision
+# −α·∇²log fᵢ(m), quasi-Newton), no quadrature involved.
+function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
     s = G.model.sites[i]
     off = s.offset                   # η = a'x + off; tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
@@ -349,9 +377,16 @@ function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float
     # (GLik, IsingLik, SpikeSlabLik, GaussLik) are used when available
     if moments === :quadratic
         z, lzt, μt, Σt = cavity_quadratic_moments(s.lik, s.y, m1 + off, s2; power=power)
+    elseif rmode === :adaptive && !_has_analytic_rule(s.lik, power) && degree(qr) <= 128
+        tm = _tilted_moments_1d_diag(s.lik, s.y, m1 + off, s2, qr, stein, power)
+        z, lzt, μt, Σt = (tm.z, tm.lz, tm.μ, tm.Σ)
+        if _gh_underresolved(tm.ess, tm.amax, tm.reff, tm.grange, degree(qr))
+            lzt, μt1, σ2t = _adaptive_fallback_1d(s.lik, s.y, m1 + off, s2, power)
+            z, lzt, μt, Σt = (exp(lzt), lzt, [μt1], reshape([σ2t], 1, 1))
+        end
     else
         z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], qr, stein=stein, power=power)
-        if robust && !_has_analytic_rule(s.lik, power) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
+        if rmode === :trap && !_has_analytic_rule(s.lik, power) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
             z, lzt, μt, Σt = tilted_moments(s.lik, s.y, [m1 + off], [s2;;], trap_rule(8.0, 3201), stein=stein, power=power)
         end
     end
@@ -420,29 +455,29 @@ end
 # in by fit! (precomputed once per fit! when all sites are rank-1).
 # Returns the proposed site-param change max(|dQ-Qi|, |dr-ri|) for the
 # convergence check.
-function _site_update_apply_1d!(G::EPApprox, i, a::AV, qr::QuadRule, stein::Bool, damp::Float64, robust::Bool, robust_tol::Float64) where AV<:AbstractVector
+function _site_update_apply_1d!(G::EPApprox, i, a::AV, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64) where AV<:AbstractVector
     # function barrier: G.state is abstractly typed (AbstractEPState field), so
     # the body is dispatched on the concrete state type — inside _hot1d! every
     # state access is statically typed and nothing boxes (perf_alloc.md §3)
-    _hot1d!(G, i, a, G.state, qr, stein, damp, robust, robust_tol)
+    _hot1d!(G, i, a, G.state, qr, stein, damp, rmode, robust_tol)
 end
 
 # state-passing variant: when the caller already holds the state in a
 # concretely-typed local (fit! → _fit_impl! barrier), the call below is a
 # static dispatch and allocates nothing (perf_alloc.md §3)
-function _site_update_apply_1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, robust::Bool, robust_tol::Float64, use_cache::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
-    _hot1d!(G, i, a, st, qr, stein, damp, robust, robust_tol, use_cache)
+function _site_update_apply_1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
+    _hot1d!(G, i, a, st, qr, stein, damp, rmode, robust_tol, use_cache)
 end
 
-function _hot1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, robust::Bool, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
-    δq, δr, lz, δs, sa2 = _hot1d_compute!(G, i, a, st, qr, stein, damp, robust, robust_tol, use_cache, want_ess)
+function _hot1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
+    δq, δr, lz, δs, sa2 = _hot1d_compute!(G, i, a, st, qr, stein, damp, rmode, robust_tol, use_cache, want_ess)
     _hot1d_apply!(G, i, a, st, δq, δr, lz, sa2, use_cache)
     return δs
 end
 
 # compute part of the rank-1 hot path: read-only w.r.t. the state and the
 # marginal cache (safe to thread in cache mode); returns the damped proposal
-function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, robust::Bool, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
+function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
     s = G.model.sites[i]
     ws = G.ws
     off = s.offset                   # η = a'x + off: tilted moments at cavity mean m+off, same variance
@@ -492,15 +527,26 @@ function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Boo
     # marginal g when the cavity is much narrower than g (dense-X GLM: SNIS
     # reweighting from g shifted the EP fixed point by O(1) in logml). The
     # cache saves the solve/matvec per site, not the node remapping.
-    lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1 + off, s2, qr, stein, 1.0)
+    if rmode === :adaptive && !_has_analytic_rule(s.lik, 1.0) && degree(qr) <= 128
+        # one-pass detector on the GH nodes (the node values are computed
+        # anyway — the diagnostics cost ~nothing, no second quadrature)
+        lzt, μt, σ2t, ess, amax, reff, grange = _tilted_moments_scalar_diag(s.lik, s.y, m1 + off, s2, qr, stein, 1.0)
+        if _gh_underresolved(ess, amax, reff, grange, degree(qr))
+            # cheap adaptive ladder: quadgk / mode-centered grid / quadratic
+            # moments — tens of log_dens evals instead of a 3201-node trap
+            lzt, μt, σ2t = _adaptive_fallback_1d(s.lik, s.y, m1 + off, s2, 1.0)
+        end
+    else
+        lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1 + off, s2, qr, stein, 1.0)
+        if rmode === :trap && !_has_analytic_rule(s.lik, 1.0) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
+            lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1 + off, s2, trap_rule(8.0, 3201), stein, 1.0)
+        end
+    end
     if use_cache
         # diagnostic only (ess_min > 0): ESS of the SNIS reweighting c/g at the
         # cached marginal — low ESS flags a strong-site / stale-cache regime
         # (nodes and reference marginal are both shifted to η-space by off)
         ws.marg_ess[i] = want_ess ? _tilted_moments_scalar_rw(s.lik, s.y, m1 + off, s2, qr, ma + off, sa2, 1.0)[4] : NaN
-    end
-    if robust && !_has_analytic_rule(s.lik, 1.0) && moment_disagreement(s.lik, s.y, m1 + off, s2, qr) > robust_tol
-        lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1 + off, s2, trap_rule(8.0, 3201), stein, 1.0)
     end
     Qp = 1 / σ2t; rp = Qp * (μt - off)   # ξ-space natural param (μt is the η-space tilted mean)
     dq = Qp - Λc; dr = rp - λc
@@ -547,9 +593,10 @@ function _hot1d_apply!(G::EPApprox, i, a::AV, st::ST, δq, δr, lz, sa2, use_cac
     return
 end
 
-function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Float64=1.0, robust::Bool=false, robust_tol::Float64=1e-6, moments::Symbol=:quadrature)
+function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Float64=1.0, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, moments::Symbol=:quadrature)
+    rmode = _robust_mode(robust)
     if size(G.model.sites[i].A, 1) == 1
-        return _site_update_1d(G, i, qr, stein, power, robust, robust_tol, moments)
+        return _site_update_1d(G, i, qr, stein, power, rmode, robust_tol, moments)
     end
     moments === :quadratic && throw(ArgumentError("moments=:quadratic supports rank-1 sites only, got rank $(size(G.model.sites[i].A, 1))"))
     s = G.model.sites[i]
@@ -685,9 +732,15 @@ Run expectation propagation on `G` in place until convergence (or
 (parallel) updates — equivalent to `batch=n` (full mini-batch), `stein=true`
 uses Stein/autodiff moments for rank-1
 sites, `power=α` is fractional EP (target unchanged), `resync` is how often
-(in cycles) the state is resynced from `Q` (Woodbury drift), `robust=true`
-auto-switches a site to the trapezoid rule when `moment_disagreement` flags
-its cavity. `moments=:quadratic` uses the quadratic site moments
+(in cycles) the state is resynced from `Q` (Woodbury drift), `robust` selects
+the robust integration mode for rank-1 sites (see [`ep`](@ref)):
+`false`/`:off` = none (default), `true`/`:trap` = recompute with
+`trap_rule(8,3201)` when `moment_disagreement` against `qr` exceeds
+`robust_tol`, `:adaptive` = free one-pass detector on the GH nodes
+(`_gh_underresolved`) + cheap fallback ladder (`_adaptive_fallback_1d`:
+adaptive quadgk / mode-centered 65-node grid / quadratic moments — tens of
+evals instead of 3201 nodes; `lz` from the best computation keeps `log_ml`
+honest). `moments=:quadratic` uses the quadratic site moments
 (`cavity_quadratic_moments`, src/moments.jl): each rank-1 site update matches
 the Gaussian of the 2nd-order Taylor expansion of the log-tilted density at
 the cavity mean — site precision `−α·∇²log fᵢ(m)` plus a gradient shift, a
@@ -700,12 +753,12 @@ convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
 loop; the non-convergence warning is always printed, regardless of
 `verbose`.
 """
-function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
+function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
     # function barrier on the concrete state type: ONE dynamic dispatch per
     # fit! call instead of one per site — inside _fit_impl! the state local is
     # statically typed, so the hot path allocates nothing per site
     # (perf_alloc.md §3)
-    return _fit_impl!(G, G.state; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
+    return _fit_impl!(G, G.state; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, rmode=_robust_mode(robust), robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
 end
 
 # Fill the per-site marginal cache (m_i, s_i) = (a_i'μ, a_i'Σa_i) from the
@@ -910,14 +963,14 @@ end
 # moments=:quadratic bypasses the hot path (site_update → _site_update_1d →
 # cavity_quadratic_moments): it is a debugging/initialisation mode, not a
 # hot path.
-function _sweep_sequential!(G::EPApprox, st::AbstractEPState, avs, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, robust::Bool, robust_tol::Float64, moments::Symbol=:quadrature)
+function _sweep_sequential!(G::EPApprox, st::AbstractEPState, avs, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
     δsite = 0.0
     for i in 1:nsites(G)
         if size(G.model.sites[i].A, 1) == 1 && power == 1.0 && moments === :quadrature
             a = avs === nothing ? _rowvec(G.model.sites[i].A) : avs[i]
-            δsite = max(δsite, _site_update_apply_1d!(G, i, a, st, qr, stein, damp, robust, robust_tol))
+            δsite = max(δsite, _site_update_apply_1d!(G, i, a, st, qr, stein, damp, rmode, robust_tol))
         else
-            dQ, dr, lz = site_update(G, i, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol, moments=moments)
+            dQ, dr, lz = site_update(G, i, qr, stein=stein, power=power, robust=rmode, robust_tol=robust_tol, moments=moments)
             δsite = max(δsite, maximum(abs.(dQ .- power .* G.Qi[i])), maximum(abs.(dr .- power .* G.ri[i])))
             update_site!(G, i, dQ, dr, lz, damp, power)
         end
@@ -931,7 +984,7 @@ end
 # batches' updates. B = n recovers full Jacobi, B = 1 sequential. Fixes the
 # stability of full Jacobi on GLMs (minibatch.md): B ~ sqrt(n)..n/8 at damp=1
 # converges where Jacobi does not, to the same fixed point.
-function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, robust::Bool, robust_tol::Float64, moments::Symbol=:quadrature)
+function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
     n = nsites(G)
     B = min(batch, n)
     δsite = 0.0
@@ -946,12 +999,12 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
         blen = b1 - b0 + 1
         if thread_ok
             Threads.@threads for k in 1:blen
-                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol, moments=moments)
+                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=rmode, robust_tol=robust_tol, moments=moments)
             end
         else
             # small batch / small p: serial compute, threading overhead dominates
             for k in 1:blen
-                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=robust, robust_tol=robust_tol, moments=moments)
+                ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=rmode, robust_tol=robust_tol, moments=moments)
             end
         end
         for k in 1:blen
@@ -977,11 +1030,11 @@ end
 # marginals — per-site work is read-only (cavity from the cache + reweighted
 # quadrature, no solves), so the compute phase is threaded; the applies
 # (O(1) diagonal updates for unary sites) run serially
-function _sweep_cached!(G::EPApprox, st::AbstractEPState, ws::EPWorkspace, avs, qr::QuadRule, stein::Bool, damp::Float64, robust::Bool, robust_tol::Float64, want_ess::Bool)
+function _sweep_cached!(G::EPApprox, st::AbstractEPState, ws::EPWorkspace, avs, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, want_ess::Bool)
     n = nsites(G)
     ups = ws.ups
     Threads.@threads for i in 1:n
-        ups[i] = _hot1d_compute!(G, i, avs[i], st, qr, stein, damp, robust, robust_tol, true, want_ess)
+        ups[i] = _hot1d_compute!(G, i, avs[i], st, qr, stein, damp, rmode, robust_tol, true, want_ess)
     end
     δsite = 0.0
     for i in 1:n
@@ -1017,7 +1070,7 @@ end
 # --- the two loops ------------------------------------------------------------
 
 # main loop: sequential (batch=0) or mini-batch (batch>0) sweeps
-function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64, crit::Symbol, resync::Int, moments::Symbol=:quadrature)
+function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, crit::Symbol, resync::Int, moments::Symbol=:quadrature)
     ws = G.ws
     m = copy(st.μ)
     δ = Inf
@@ -1027,8 +1080,8 @@ function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr:
         _pre_sweep!(st, G, ws, avs, false, false, c, resync)
         crit === :rel && _post_sd!(ws.sd, st)
         δsite = batch > 0 ?
-            _sweep_batch!(G, st, avs, batch, qr, stein, damp, power, robust, robust_tol, moments) :
-            _sweep_sequential!(G, st, avs, qr, stein, damp, power, robust, robust_tol, moments)
+            _sweep_batch!(G, st, avs, batch, qr, stein, damp, power, rmode, robust_tol, moments) :
+            _sweep_sequential!(G, st, avs, qr, stein, damp, power, rmode, robust_tol, moments)
         _fold_sweep!(st, false, false)
         dμ = ws.dμ                       # Δμ into the workspace buffer (no alloc)
         dμ .= st.μ .- m
@@ -1045,7 +1098,7 @@ end
 # min quadrature ESS drops below `ess_min`) — between refreshes the per-site
 # work is O(1) + quadrature with NO solves/matvecs. No measured gains yet;
 # kept as a separate loop on purpose.
-function _fit_cached_loop!(G::EPApprox, st::AbstractEPState, avs; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, robust::Bool, robust_tol::Float64, crit::Symbol, refresh::Int, ess_min::Float64, resync::Int)
+function _fit_cached_loop!(G::EPApprox, st::AbstractEPState, avs; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, crit::Symbol, refresh::Int, ess_min::Float64, resync::Int)
     ws = G.ws
     m = copy(st.μ)
     δ = Inf
@@ -1055,7 +1108,7 @@ function _fit_cached_loop!(G::EPApprox, st::AbstractEPState, avs; qr::QuadRule, 
         refresh_now = force_refresh || (c - 1) % refresh == 0
         _pre_sweep!(st, G, ws, avs, true, refresh_now, c, resync)
         crit === :rel && _post_sd!(ws.sd, st)   # sparse: no-op while stale/frozen
-        δsite = _sweep_cached!(G, st, ws, avs, qr, stein, damp, robust, robust_tol, ess_min > 0)
+        δsite = _sweep_cached!(G, st, ws, avs, qr, stein, damp, rmode, robust_tol, ess_min > 0)
         _fold_sweep!(st, true, refresh_now)
         dμ = ws.dμ
         dμ .= st.μ .- m
@@ -1070,7 +1123,7 @@ end
 
 # --- driver -------------------------------------------------------------------
 
-function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true) where {ST<:AbstractEPState}
+function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, rmode::Symbol=:off, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true) where {ST<:AbstractEPState}
     ws = G.ws
     n = nsites(G)
     avs = _site_row_views(G)
@@ -1087,9 +1140,9 @@ function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6
         _post_sd!(ws.sd, st) || (sync!(st); _post_sd!(ws.sd, st))
     end
     if use_cache
-        δ, ncycles = _fit_cached_loop!(G, st, avs; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, resync=resync)
+        δ, ncycles = _fit_cached_loop!(G, st, avs; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, resync=resync)
     else
-        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, robust=robust, robust_tol=robust_tol, crit=crit, resync=resync, moments=moments)
+        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, resync=resync, moments=moments)
     end
     if use_cache && !(st isa SparseState)
         _rebuild_state_from_sites!(st, G, avs)   # fold the last sweeps into (Q, r)
@@ -1098,15 +1151,19 @@ function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6
     ws.cache_on = false
     sync!(st)
     G.lastδ = δ
+    G.status = _fit_status(G, δ, tol)
     # one-line convergence summary (gated on `verbose`); the non-convergence
     # warning below is ALWAYS printed, independent of `verbose`
     mode = parallel ? (use_cache ? "parallel Jacobi (batch=$n), cache refresh=$refresh" :
                                    "parallel Jacobi (batch=$n)") :
            batch > 0 ? "batch=$batch" : "sequential"
     if verbose
-        @info "EP fit: cycles=$ncycles, δ=$(round(G.lastδ, sigdigits=3)), tol=$tol, crit=$crit, mode=$mode, converged=$(δ < tol)"
+        @info "EP fit: cycles=$ncycles, δ=$(round(G.lastδ, sigdigits=3)), tol=$tol, crit=$crit, mode=$mode, converged=$(δ < tol), status=$(G.status)"
     end
     δ < tol || @info "EP did not reach tolerance (δ=$δ); consider damping or more quadrature nodes"
+    if G.status === :spurious
+        @warn "EP reached tolerance but the fixed point looks spurious: log_ml=$(log_ml(G)) violates the bound $(log_ml_ub(G.model)) (or has non-finite site evidence) — try robust=:adaptive, damp<1, power<1, or a warm start from a converged point (see ep_grid)"
+    end
     return G
 end
 
@@ -1121,10 +1178,29 @@ damped Jacobi (parallel) updates — equivalent to `batch=n`, `stein=true`
 uses Stein/autodiff moments
 for rank-1 sites, `power=α` is fractional EP (target unchanged), `resync`
 is how often (in cycles) the state is resynced from `Q` (Woodbury drift).
-`robust=true` re-computes rank-1 tilted moments with the trapezoid rule
-(`trap_rule`) whenever `moment_disagreement` against `qr` exceeds
-`robust_tol` — the robust integration mode for kinked/bounded factors
-(status.md; `test/quadrature.jl`). `moments=:quadratic` selects the
+`robust` selects the robust integration mode for rank-1 sites
+(`robust=false`/`:off` = off, default):
+
+- `robust=true` (≡ `:trap`, legacy) re-computes the tilted moments with
+  `trap_rule(8,3201)` whenever `moment_disagreement` against `qr` exceeds
+  `robust_tol` — accurate but expensive (3201 nodes per flagged site);
+- `robust=:adaptive` uses a **free one-pass detector** on the GH nodes
+  themselves (`_gh_underresolved`: ESS, max node weight and log-range of the
+  integrand at the nodes already evaluated — no second quadrature) and, only
+  when it fires (under-resolved cavity), a **cheap fallback ladder**
+  (`_adaptive_fallback_1d`, src/moments.jl): adaptive `quadgk` of the vector
+  integrand `[1,η,η²]·exp(g−gmax)` over the cavity range, or — for
+  log-concave likelihood-dominated cavities (weak prior: the GH nodes at the
+  cavity mean miss the likelihood peak, pois_stability.md) — a 65-node
+  trapezoid grid centered on the tilted **mode**, and as a last resort the
+  quadratic (Taylor-at-cavity-mean) moments with precision clamped positive.
+  Cost scales with the actual integrand complexity (tens of `log_dens` evals,
+  not 3201), and `lz` is taken from the best available computation so
+  `log_ml(G)` / `G.status` stay honest. Near EP fixed points the detector
+  does not fire at all. Rank-2–3 sites are unaffected (use
+  `qr=smolyak_rule(level, d; base=:trap)` there).
+
+`moments=:quadratic` selects the
 quadratic site moments (`cavity_quadratic_moments`, src/moments.jl):
 each rank-1 site update matches the Gaussian of the 2nd-order Taylor
 expansion of the log-tilted density at the cavity mean (site precision
@@ -1159,7 +1235,7 @@ convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
 loop; `verbose=false` silences it (the non-convergence warning is always
 printed).
 """
-function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Bool=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
+function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
     G = EPApprox(M, qr=qr, stein=stein, power=power, backend=backend, moments=moments)
     fit!(G, qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
 end
@@ -1196,3 +1272,38 @@ O(p) thanks to the online state bookkeeping: `logZ(Q, r)` uses the maintained
 function log_ml(G::EPApprox)
     logZ(G.state) - G.logZ0 + sum(G.logz)
 end
+
+"""
+    log_ml_ub(M::EPModel)
+
+Hard upper bound for `log_ml` when every site factor is a proper pmf or
+indicator in its observation (`_is_pmf`, src/likelihoods.jl): then each factor
+is ≤ 1 pointwise, so the marginal likelihood obeys `m(y) ≤ 1` and
+`log_ml ≤ 0`. Returns `Inf` when any site is density-valued (can exceed 1).
+Used by `fit!` to flag spurious fixed points: a *converged* fit whose `log_ml`
+exceeds the bound has garbage evidence (observed up to +1e37 with δ ≤ 1e-9 on
+weak-prior Poisson grids — eval/latte/README.md §Limitations 4).
+"""
+log_ml_ub(M::EPModel) = all(s -> _is_pmf(s.lik), M.sites) ? 0.0 : Inf
+
+# Classify the outcome of a fit! call from the residual δ and the evidence.
+# :diverged — non-finite residual; :maxcycles — δ ≥ tol; :spurious — δ < tol
+# but the evidence is impossible (non-finite logz, or log_ml above log_ml_ub);
+# :converged — otherwise.
+function _fit_status(G::EPApprox, δ, tol)
+    isfinite(δ) || return :diverged
+    δ < tol || return :maxcycles
+    lml = log_ml(G)
+    ok = all(isfinite, G.logz) && isfinite(lml) && lml <= log_ml_ub(G.model) + 1e-6
+    return ok ? :converged : :spurious
+end
+
+"""
+    converged(G::EPApprox)
+
+True if the last `fit!` reached tolerance with sane evidence
+(`G.status === :converged`). A fit can stop on the residual alone while sitting
+at a spurious fixed point with garbage `log_ml` — check `G.status` (or this)
+before trusting `log_ml(G)` on weak-prior / grid-corner fits.
+"""
+converged(G::EPApprox) = G.status === :converged

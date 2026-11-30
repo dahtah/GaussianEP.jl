@@ -2,7 +2,7 @@
 
 julia_version = "1.13.3"
 manifest_format = "2.1"
-project_hash = "5a6bab579c5b26b9bdc9f33b22f99ad54d6abcde"
+project_hash = "ceb5093f60926080027082b139e7f0684ef2e5a9"
 
 [[deps.Accessors]]
 deps = ["CompositionsBase", "ConstructionBase", "Dates", "InverseFunctions", "MacroTools"]
@@ -181,7 +181,7 @@ uuid = "a0844989-3bd2-4988-8bea-c9407ab0941b"
 version = "1.1.0"
 
 [[deps.GaussianEP]]
-deps = ["Distributions", "FastGaussQuadrature", "ForwardDiff", "LinearAlgebra", "LogExpFunctions", "SparseArrays", "SpecialFunctions", "StaticArrays", "Statistics"]
+deps = ["Distributions", "FastGaussQuadrature", "ForwardDiff", "LinearAlgebra", "LogExpFunctions", "QuadGK", "SparseArrays", "SpecialFunctions", "StaticArrays", "Statistics"]
 path = "."
 uuid = "2d72bc77-855f-486f-9f10-bfd23a0f3fd5"
 version = "0.1.0"

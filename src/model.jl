@@ -15,9 +15,12 @@ The rank d is a type parameter so that moment computation and site
 updates can dispatch on it.
 
 The offset is used to modify the linear predictor, a useful feature in certain
-cases (like Poisson models). 
+cases (like Poisson models). `Site` is **mutable** (the `offset` field can be
+changed in place with [`set_offset!`](@ref)), so a hyperparameter carried by
+the site offset can be moved without rebuilding the model — see the `:sites`
+path of `ep_grid(...; hp=...)`.
 """
-struct Site{d,A,L,Y} <: AbstractSite
+mutable struct Site{d,A,L,Y} <: AbstractSite
     A :: A      # d × m matrix
     y :: Y      # observation attached to the factor
     lik :: L    # likelihood, log_dens(lik, η, y) defined on R^d
@@ -28,6 +31,19 @@ Site(A::AbstractMatrix, y, lik) = Site{size(A,1),typeof(A),typeof(lik),typeof(y)
 Site(A::AbstractMatrix, y, lik, offset::Real) = Site{size(A,1),typeof(A),typeof(lik),typeof(y)}(A, y, lik, Float64(offset))
 Site(A::AbstractMatrix, y, lik, offset::AbstractVector) =
     throw(ArgumentError("Site offset must be a scalar (got a vector); for rank-d sites a scalar offset broadcasts over the components of η = A*x"))
+
+"""
+    set_offset!(s::Site, offset)
+
+Set the scalar offset of a `Site` **in place** (η = A*x + offset). Used by
+hyperparameter sweeps (`ep_grid(...; hp=[:sites, (G,o) -> set_offset!(G.model.sites[i], o)])`)
+to move an offset parameter without rebuilding the model; the offset enters
+the tilted moments at the next `fit!`.
+"""
+function set_offset!(s::Site, offset::Real)
+    s.offset = Float64(offset)
+    return s
+end
 
 function Base.show(io::IO, s::Site{d}) where d
     print(io, "Site of rank $d, lik=$(typeof(s.lik))")

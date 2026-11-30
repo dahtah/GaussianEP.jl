@@ -841,11 +841,19 @@ function Σa(st::SparseState, a::AbstractVector)
 end
 
 function reset!(st::SparseState, Q::AbstractMatrix, r::AbstractVector)
-    st.Q = sparse(Q)          # replace (sparsity pattern may differ), not .= 
+    Qs = Q isa SparseMatrixCSC ? Q : sparse(Q)
+    old = getfield(st, :Q)
+    if size(Qs) == size(old) && Qs.colptr == old.colptr && Qs.rowval == old.rowval
+        # same sparsity pattern: keep the cached symbolic factor (AMD ordering),
+        # only the values change → the next refactor is numeric-only
+        old.nzval .= Qs.nzval
+    else
+        st.Q = Qs                  # replace (sparsity pattern may differ), not .=
+        st.pat_colptr = Int[]     # invalidate the symbolic cache → re-analyze on next factor
+        st.pat_rowval = Int[]
+        st.iperm = Int[]
+    end
     st.r .= r
-    st.pat_colptr = Int[]     # invalidate the symbolic cache → re-analyze on next factor
-    st.pat_rowval = Int[]
-    st.iperm = Int[]
     st.stale = true
     st.frozen = false
     st.jacobi = false

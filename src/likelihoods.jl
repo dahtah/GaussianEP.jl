@@ -34,10 +34,25 @@ full log marginal likelihood `log m(y)` for Gaussian observation models.
 `GLik()` is the unit-variance case `σ = 1`, bit-identical to
 `-.5*(η-y)^2 - .5*log(2π)`.
 """
-struct GLik <: Likelihood
+mutable struct GLik <: Likelihood
     σ :: Float64
 end
 GLik() = GLik(1.0)
+
+"""
+    set_σ!(g::GLik, σ)
+
+Set the noise standard deviation of a `GLik` **in place** (σ > 0 required).
+Used by hyperparameter sweeps (`ep_grid(...; hp=[:sites, ...])`) to move a
+likelihood parameter without rebuilding the model or the `EPApprox` — the EP
+site updates then pick up the new σ on the next `fit!`. Construction syntax
+is unchanged; `GLik` is mutable so that the field can be changed in place.
+"""
+function set_σ!(g::GLik, σ::Real)
+    σ > 0 || throw(ArgumentError("GLik: σ must be positive, got $σ"))
+    g.σ = Float64(σ)
+    return g
+end
 
 function log_dens(g::GLik, f, y)
     return -.5*((f-y)/g.σ)^2 - log(g.σ) - .5*log(2π)
@@ -85,8 +100,22 @@ i.e. `y ~ Poisson(a*exp(η))`. Used for binned Poisson-process counts in
 log-Gaussian Cox models, where `a` is the cell area (`PoisLik()` is the
 a = 1 special case). Tilted moments go through the generic quadrature path.
 """
-struct PoisLikA <: Likelihood
+mutable struct PoisLikA <: Likelihood
     a :: Float64
+end
+
+"""
+    set_a!(l::PoisLikA, a)
+
+Set the rate scale `a` of a `PoisLikA` **in place** (a > 0 required), e.g. the
+cell area of an LGCP model. Used by hyperparameter sweeps
+(`ep_grid(...; hp=[:sites, ...])`) to move a likelihood parameter without
+rebuilding the model.
+"""
+function set_a!(l::PoisLikA, a::Real)
+    a > 0 || throw(ArgumentError("PoisLikA: a must be positive, got $a"))
+    l.a = Float64(a)
+    return l
 end
 
 function log_dens(l::PoisLikA, f, y)
@@ -166,7 +195,7 @@ large-`n` factors the tilted density is sharply peaked and Gauss–Hermite
 under-resolves it (as for any peaked factor): use `robust=true` (automatic
 trapezoid fallback) or `qr=trap_rule(L, N)`.
 """
-struct BinomialLik{F} <: Likelihood
+mutable struct BinomialLik{F} <: Likelihood
     invlink :: F
     k :: Int
     n :: Int
@@ -175,6 +204,26 @@ struct BinomialLik{F} <: Likelihood
         n >= 1 || throw(ArgumentError("need n ≥ 1, got n=$n"))
         new{F}(invlink, Int(k), Int(n))
     end
+end
+
+"""
+    set_k!(bl::BinomialLik, k)   /   set_n!(bl::BinomialLik, n)
+
+Set the observed count `k` (resp. the number of trials `n`) of a
+`BinomialLik` **in place** (0 ≤ k ≤ n, n ≥ 1 required). Used by
+hyperparameter sweeps (`ep_grid(...; hp=[:sites, ...])`) to move the
+observation carried by the likelihood without rebuilding the site.
+"""
+function set_k!(bl::BinomialLik, k::Integer)
+    0 <= k <= bl.n || throw(ArgumentError("need 0 ≤ k ≤ n=$(bl.n), got k=$k"))
+    bl.k = Int(k)
+    return bl
+end
+function set_n!(bl::BinomialLik, n::Integer)
+    n >= 1 || throw(ArgumentError("need n ≥ 1, got n=$n"))
+    bl.k <= n || throw(ArgumentError("need k=$(bl.k) ≤ n=$n"))
+    bl.n = Int(n)
+    return bl
 end
 
 function log_dens(bl::BinomialLik, f, y)
@@ -283,9 +332,46 @@ The factor has no density w.r.t. Lebesgue measure, so `log_dens` is only the
 continuous (slab) part — EP never calls it, because `tilted_moments` has an
 analytic rule for this likelihood that handles the spike mass exactly.
 """
-struct SpikeSlabLik <: Likelihood
+mutable struct SpikeSlabLik <: Likelihood
     w :: Float64    # spike probability
     τ2 :: Float64   # slab variance
 end
 
+"""
+    set_w!(l::SpikeSlabLik, w)   /   set_τ2!(l::SpikeSlabLik, τ2)
+
+Set the spike probability `w` (0 ≤ w ≤ 1) resp. the slab variance `τ2` (> 0)
+of a `SpikeSlabLik` **in place**. Used by hyperparameter sweeps over `(w, τ2)`
+(`ep_grid(...; hp=[:sites, (G,w) -> set_w!(G.model.sites[i].lik, w)])`): the
+analytic tilted-moment rule and `inclusion_probs` read `l.w`/`l.τ2` at every
+site update, so the next `fit!` picks the new value up with no rebuild.
+"""
+function set_w!(l::SpikeSlabLik, w::Real)
+    0 <= w <= 1 || throw(ArgumentError("SpikeSlabLik: w must be in [0,1], got $w"))
+    l.w = Float64(w)
+    return l
+end
+function set_τ2!(l::SpikeSlabLik, τ2::Real)
+    τ2 > 0 || throw(ArgumentError("SpikeSlabLik: τ2 must be positive, got $τ2"))
+    l.τ2 = Float64(τ2)
+    return l
+end
+
 log_dens(l::SpikeSlabLik, η, y) = log1p(-l.w) - .5*(η^2/l.τ2 + log(2π*l.τ2))
+
+# ── spurious-fixed-point detection (see log_ml_ub in src/ep.jl) ──
+# `_is_pmf(lik)` is true when every site factor is ≤ 1 pointwise: fully
+# normalized pmfs in the observation (Poisson/Bernoulli families) or indicator
+# constraints (Ising, hard sphere). Then m(y) ≤ 1 and log_ml ≤ 0 is a hard
+# upper bound — a converged EP fit above it is a spurious fixed point.
+# Density-valued factors (GLik, GaussLik, LaplaceLik, SpikeSlabLik, …) can
+# exceed 1, so models containing them get no bound (Inf).
+_is_pmf(::PoisLik) = true
+_is_pmf(::PoisLikA) = true
+_is_pmf(::Logit) = true
+_is_pmf(::ProbitLik) = true
+_is_pmf(::BernLik) = true
+_is_pmf(::IsingLik) = true
+_is_pmf(::HardSphere) = true
+_is_pmf(::BinomialLik) = true
+_is_pmf(::Likelihood) = false
