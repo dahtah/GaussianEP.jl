@@ -17,9 +17,9 @@
 #   :r0        — only the base linear term changes: set_r0! (r and μ = Σr
 #                resync in place, NO Q touch, no refactor, logZ0 resync).
 #   :sites     — only likelihood/site parameters change: mutated in place via
-#                the setters (set_w!, set_σ!, set_a!, set_k!/set_n!, set_offset!)
-#                on the MUTABLE likelihoods/Site; the next fit! updates Q through
-#                the EP site updates themselves — no rebuild at all.
+#                set_lik_hyperpar!(lik, name, value) (or the kwargs/vector/pairs
+#                forms) on the MUTABLE likelihoods/Site; the next fit! updates Q
+#                through the EP site updates themselves — no rebuild at all.
 #   :q0_pattern / :design / :structure — pattern/design/latent-dim changes:
 #                warm_start + rebuild! (full state reconstruction).
 
@@ -75,7 +75,7 @@ function _set_base!(G::EPApprox, Q0new::AbstractMatrix, τnew::Real)
     if Q0new !== Q0old
         G.model = EPModel(Q0new, M.sites; r0=M.r0)   # same sites vector (shared), same type
     end
-    G.logZ0 = safe_log_partition(st.τ .* Q0new, Vector{Float64}(M.r0))
+    G.logZ0 = _base_logZ0_val(st.τ .* Q0new, Vector{Float64}(M.r0))   # pseudo-determinant convention for singular Q0 (src/intrinsic.jl)
     return G
 end
 
@@ -122,7 +122,7 @@ function set_r0!(G::EPApprox, r0new::AbstractVector)
     r = st.r .+ (r0v .- M.r0)       # r = r0new + Σᵢ Aᵢ'rᵢ  (site part unchanged)
     _set_state_r!(st, r)            # μ = Σr resync only — no Q touch, no refactor
     M.r0 .= r0v                     # r0 is a Vector field: mutate in place
-    G.logZ0 = safe_log_partition(st.τ .* M.Q0, r0v)
+    G.logZ0 = _base_logZ0_val(st.τ .* M.Q0, r0v)
     return G
 end
 
@@ -243,12 +243,123 @@ stays correct. Site parameters `Qi, ri` are kept (warm start). The model's
 `Q0` is interpreted as the *unscaled* base measure; `G.state.τ` defaults to 1.
 
 This is the special case `set_Q0!(G, G.model.Q0)` with `τnew = τ` of the
-general in-place base-measure update ([`set_Q0!`](@ref)); the two compose:
-after `set_Q0!(G, Q0new)`, `set_tau!(G, τ)` scales the NEW base `Q0new`.
+general in-place base-measure update (`GaussianEP.set_Q0!`, not exported);
+the two compose: after `set_Q0!(G, Q0new)`, `set_tau!(G, τ)` scales the NEW
+base `Q0new`. (`set_Q0!`/`set_r0!`/`set_tau!`/`rebuild!` are internal helpers —
+call them qualified, e.g. `GaussianEP.set_tau!(G, τ)`.)
 """
 function set_tau!(G::EPApprox, τ::Real)
     G.state.τ == τ && return G
     return _set_base!(G, G.model.Q0, τ)
+end
+
+# ---------------------------------------------------------------------------
+# Guarded per-point extraction for grid sweeps (#4)
+# ---------------------------------------------------------------------------
+# A grid point can fail AFTER its fit! ran: at a spurious fixed point the
+# marginal variances can go negative and `se(G)` throws DomainError (sqrt of a
+# negative), `log_ml`/`mean` can be unavailable, etc. Such a failure at ONE
+# point must not abort the whole sweep — `_extract_ok` runs the extraction and
+# reports whether a usable (finite) value came out; the caller then records the
+# point as failed (status=:error/:spurious, NaN/Inf fields) and CONTINUES.
+
+"""
+    _extract_ok(f) -> (value, ok)
+
+Run `f()` and return `(f(), true)` when it succeeds with a finite result (for
+arrays: entirely finite), and `(nothing, false)` when it throws or yields
+non-finite entries. Internal helper for the per-point post-processing of
+`ep_grid` / `glm_regpath` (issue #4).
+"""
+function _extract_ok(f)
+    v = try
+        f()
+    catch
+        return (nothing, false)
+    end
+    ok = v isa AbstractArray ? all(isfinite, v) : isfinite(v)
+    return (v, ok)
+end
+
+# `_extract(f, default)`: `f()` when usable, `default` otherwise (NaN/Inf
+# where a value is unavailable).
+_extract(f, default) = ((v, ok) = _extract_ok(f); ok ? v : default)
+
+# non-finite → zero (for weighted averages over grids with failed points; a
+# no-op when every entry is finite)
+_nan0(x) = isfinite(x) ? x : zero(x)
+
+# ---------------------------------------------------------------------------
+# Result structs of ep_grid / glm_regpath / glm_autotune
+# ---------------------------------------------------------------------------
+# Concrete result types (exported) instead of plain NamedTuples: specialising
+# Base.show on NamedTuple{exact keys} is Base-owned-signature type piracy
+# (flagged by Aqua.test_piracies), so each result is now its own struct with
+# the SAME field names — field access (`r.logml`, `path.τs`, `at.τ_opt`) is
+# unchanged, and `show`/`show(io, "text/plain", r)` print the same compact
+# summaries as before. (Iterating / destructuring / pairs() over the result
+# was never part of the API and no longer works — use the fields.)
+
+"""
+    EPGridResult
+
+Result of [`ep_grid`](@ref) — a concrete struct (exported) with the same
+fields the old named tuple had:
+
+- `θs` — the grid as passed in,
+- `visited` — the visiting permutation (indexed by original grid index),
+- `logml`, `lastδ`, `status`, `paths` — per-point EP `log_ml`, residual,
+  `status` and update path, indexed by the ORIGINAL grid index,
+- `μs`, `sds` — p×nθ matrices of posterior means / marginal sds,
+- `tsec` — per-point wall time,
+- `G` — the last `EPApprox` (the last good one if the final points failed).
+
+`show` prints a one-line summary (converged count, logml range).
+"""
+struct EPGridResult{Tθs, TG}
+    θs::Tθs
+    visited::Vector{Int}
+    logml::Vector{Float64}
+    lastδ::Vector{Float64}
+    status::Vector{Symbol}
+    μs::Matrix{Float64}
+    sds::Matrix{Float64}
+    tsec::Vector{Float64}
+    paths::Vector{Symbol}
+    G::TG
+end
+
+"""
+    RegPath
+
+Result of [`glm_regpath`](@ref) — a concrete struct (exported) with the same
+fields the old named tuple had: `τs` (the grid, in **decreasing** order),
+`μs` / `sds` (p×nsteps posterior means / marginal sds), `logml` (EP log marginal
+likelihood per point), and `μavg` / `sdavg` (model-averaged mean / marginal
+sds with weights ∝ exp(logml)). `show` prints a compact summary (τ grid,
+logml per point, best τ).
+"""
+struct RegPath
+    τs::Vector{Float64}
+    μs::Matrix{Float64}
+    sds::Matrix{Float64}
+    logml::Vector{Float64}
+    μavg::Vector{Float64}
+    sdavg::Vector{Float64}
+end
+
+"""
+    AutoTuneResult
+
+Result of [`glm_autotune`](@ref) — a concrete struct (exported) with the same
+fields the old named tuple had: `τ_opt` (the grid τ maximising the finite EP
+log marginal likelihood), `G` (the `EPApprox` refitted at `τ_opt`), and `path`
+(the full [`RegPath`](@ref)). `show` prints a one-line summary.
+"""
+struct AutoTuneResult
+    τ_opt::Float64
+    G::EPApprox
+    path::RegPath
 end
 
 """
@@ -277,7 +388,7 @@ along the path (`batch=B` runs mini-batch sweeps of size B, `refresh`/`ess_min`
 control the cached-marginal mode, `crit` selects the convergence criterion,
 `verbose=false` silences the per-fit convergence summary).
 
-Returns a named tuple:
+Returns a [`RegPath`](@ref) struct (exported) with fields:
 
 - `τs` — the grid, in **decreasing** order (τ1 first, τ0 last),
 - `μs` — p×nsteps matrix of posterior means, `sds` — marginal posterior sds,
@@ -285,6 +396,14 @@ Returns a named tuple:
   selection),
 - `μavg`, `sdavg` — model-averaged mean and marginal sds, with weights
   ∝ exp(logml) over the path.
+
+**Per-point failures (#4):** a grid point whose `fit!` throws (e.g.
+`PosDefException` at a weak-τ corner) or whose post-processing fails (e.g.
+`se(G)` `DomainError` at a spurious fixed point with negative marginal
+variance) does **not** abort the path: the point is recorded with `NaN`
+`logml`/`μs`/`sds` and gets zero weight in the model average, and the sweep
+continues with the next τ warm-started from the current site parameters.
+When every point converges the results are exactly as before.
 """
 function glm_regpath(X, y, lik, τ0, τ1; nsteps=10, qr=QuadRule(20), maxcycles=50,
                      tol=1e-8, damp=1.0, stein::Bool=false, parallel::Bool=false,
@@ -301,19 +420,35 @@ function glm_regpath(X, y, lik, τ0, τ1; nsteps=10, qr=QuadRule(20), maxcycles=
     M = glm_model(X, y, lik, 1.0)
     G = EPApprox(M; qr=qr, stein=stein, power=power, backend=backend)
     for (k, τ) in enumerate(τs)
-        set_tau!(G, τ)
-        fit!(G; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein,
-             parallel=parallel, power=power, batch=batch, refresh=refresh,
-             ess_min=ess_min, crit=crit, verbose=verbose)
-        μs[:, k] .= mean(G)
-        sds[:, k] .= se(G)
-        lml[k] = log_ml(G)
+        # per-point guard (#4): a failure at ONE τ (set_tau!/fit! throws, or
+        # the log_ml/mean/se post-processing fails) is recorded as NaN fields
+        # and the path CONTINUES with the next τ
+        err = try
+            set_tau!(G, τ)
+            fit!(G; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein,
+                 parallel=parallel, power=power, batch=batch, refresh=refresh,
+                 ess_min=ess_min, crit=crit, verbose=verbose)
+            nothing
+        catch e
+            e
+        end
+        if err === nothing
+            lml[k] = _extract(() -> log_ml(G), NaN)
+            μs[:, k] .= _extract(() -> mean(G), fill(NaN, p))
+            sds[:, k] .= _extract(() -> se(G), fill(NaN, p))
+        else
+            lml[k] = NaN
+            μs[:, k] .= NaN
+            sds[:, k] .= NaN
+        end
     end
-    w = softmax(lml)                    # model weights ∝ exp(logml)
-    μavg = μs * w
-    varavg = vec(sum(w' .* (sds .^ 2 .+ μs .^ 2), dims=2)) .- μavg .^ 2
+    # model weights ∝ exp(logml); failed points (NaN logml) get weight 0
+    # (identical to softmax(lml) when every point is finite)
+    w = softmax([isfinite(l) ? l : -Inf for l in lml])
+    μavg = _nan0.(μs) * w
+    varavg = vec(sum(w' .* _nan0.(sds .^ 2 .+ μs .^ 2), dims=2)) .- μavg .^ 2
     sdavg = sqrt.(max.(varavg, 0.0))
-    (τs=τs, μs=μs, sds=sds, logml=lml, μavg=μavg, sdavg=sdavg)
+    return RegPath(τs, μs, sds, lml, μavg, sdavg)
 end
 
 """
@@ -321,19 +456,20 @@ end
 
 Empirical-Bayes selection of the prior precision τ for a GLM on the new EP
 core: runs `glm_regpath` over [τ0, τ1] (traversed from τ1 down to τ0) and
-refits at the τ maximising the EP log marginal likelihood. Returns
-`(τ_opt, G, path)` with `G` the fitted `EPApprox` at `τ_opt` and `path` the
-full `glm_regpath` result (its `τs` in decreasing order). `kwargs` are
-forwarded to both `glm_regpath` and the final `ep` refit (so `batch`,
-`refresh`, `ess_min`, `crit`, `verbose`, `maxcycles`, `tol`, ... are all
-understood).
+refits at the τ maximising the EP log marginal likelihood. Returns an
+[`AutoTuneResult`](@ref) struct (exported) with fields `τ_opt`, `G`, `path` —
+`G` the fitted `EPApprox` at `τ_opt` and `path` the full [`RegPath`](@ref)
+(its `τs` in decreasing order). `kwargs` are forwarded to both `glm_regpath`
+and the final `ep` refit (so `batch`, `refresh`, `ess_min`, `crit`, `verbose`,
+`maxcycles`, `tol`, ... are all understood).
 """
 function glm_autotune(X, y, lik, τ0, τ1; nsteps=10, kwargs...)
     path = glm_regpath(X, y, lik, τ0, τ1; nsteps=nsteps, kwargs...)
-    k = argmax(path.logml)
+    fin = findall(isfinite, path.logml)          # failed points (#4) are NaN: skip them
+    k = isempty(fin) ? 1 : fin[argmax(path.logml[fin])]
     τ_opt = path.τs[k]
     G = ep(glm_model(X, y, lik, τ_opt); kwargs...)
-    (τ_opt=τ_opt, G=G, path=path)
+    return AutoTuneResult(τ_opt, G, path)
 end
 
 # ---------------------------------------------------------------------------
@@ -377,14 +513,17 @@ end
 #                                  function θv -> r0 vector); applied as
 #                                  set_r0!(G, r0(θv))
 #   (:sites, apply!)             — apply!(G, θv) mutates likelihood/site fields
-#                                  in place (set_w!, set_σ!, set_a!, set_k!/
-#                                  set_n!, set_offset!, ...); the next fit!
-#                                  updates Q through the EP site updates
+#                                  in place via set_lik_hyperpar!(lik, name, value)
+#                                  (e.g. :w, :σ, :a, :k/:n, :offset, :R, :λ, :β,
+#                                  :center); the next fit! updates Q through the
+#                                  EP site updates
 #   :q0_pattern / :design / :structure — pattern/design/latent-dim change:
 #                                  always the warm_start + rebuild! path
 # ---------------------------------------------------------------------------
 
-function _normalize_hp(hp, base_of_θ::Function, r0)
+# `_hp_entries(hp, base_of_θ, r0)`: parse the `hp` keyword of ep_grid into a
+# vector of (flag, apply!) entries — see the comment block above.
+function _hp_entries(hp, base_of_θ::Function, r0)
     out = NamedTuple{(:flag, :apply!)}[]
     for h in hp
         if h === :q0_scale
@@ -405,6 +544,170 @@ function _normalize_hp(hp, base_of_θ::Function, r0)
     return out
 end
 
+# ---------------------------------------------------------------------------
+# ep_grid helpers: θ-grid access, per-point update + fit, result assembly
+# ---------------------------------------------------------------------------
+# θ grid access (#5): `θs` may be a vector/range of per-point θ values — each
+# θ a tuple, vector, or any iterable of components — or a MATRIX whose ROWS
+# are the grid points (row-wise: point j is θs[j, :]).
+_grid_nθ(θs) = θs isa AbstractMatrix ? size(θs, 1) : length(θs)
+_grid_θat(θs, j) = θs isa AbstractMatrix ? vec(θs[j, :]) : θs[j]
+_grid_θcomps(θ) = θ isa Tuple ? θ : Tuple(collect(θ))
+# per-point components: a single hp entry (or none) takes θ itself as the
+# single component
+_grid_comps(hps, θ) = (hps === nothing || length(hps) == 1) ? (θ,) : _grid_θcomps(θ)
+
+# component-count validation for multi-entry hp grids (checks the FIRST grid
+# point, as before)
+function _grid_validate_comps!(hps, θs, nθ)
+    if hps !== nothing && length(hps) > 1 && nθ > 0
+        nc = try length(_grid_comps(hps, _grid_θat(θs, 1))) catch; -1 end
+        nc == length(hps) || error("ep_grid: with $(length(hps)) hp entries each θ must be a " *
+              "tuple/vector of $(length(hps)) components, got $(_grid_θat(θs, 1))")
+    end
+    return nothing
+end
+
+# base measure / linear term at grid point θ, honouring which hp entry (if
+# any) carries the :q0_scale/:rebuild or :r0 component
+_grid_base_of(base_of_θ::Function, q0k, hps, θ) =
+    (q0k === nothing || q0k === 0) ? base_of_θ(θ) : base_of_θ(_grid_comps(hps, θ)[q0k])
+_grid_r0_of(r0, r0k, hps, θ, p) = r0 === nothing ? zeros(p) :
+    r0 isa Function ? ((r0k === nothing || r0k === 0) ? r0(θ) : r0(_grid_comps(hps, θ)[r0k])) :
+    Vector{Float64}(r0)
+
+# visiting order: :given, :strength (descending strength), or an explicit
+# permutation of 1:nθ
+function _grid_perm(order, strength, θs, nθ)
+    perm = if order === :given
+        collect(1:nθ)
+    elseif order === :strength
+        strength === nothing && error("ep_grid: order=:strength needs a `strength` function θ -> real (larger = stronger regularisation, visited first)")
+        sortperm([strength(_grid_θat(θs, j)) for j in 1:nθ]; rev=true)
+    elseif order isa AbstractVector{<:Integer}
+        collect(Int, order)
+    else
+        error("ep_grid: `order` must be :given, :strength, or a permutation of 1:$nθ")
+    end
+    (length(perm) == nθ && allunique(perm)) || error("ep_grid: `order` must be a permutation of 1:$nθ")
+    return perm
+end
+
+# one grid point's update path: (re)build the model+approx (legacy / first
+# point) or apply the hp entries in place on the live G (with the
+# pattern-growth → warm_start + rebuild! fallback). Returns (G, path).
+function _apply_grid_point!(G, Ggood, hps, θ, Q0, r0j, sites, backend, qr)
+    if hps === nothing || Ggood === nothing
+        # legacy / first point: (re)build the model and the approximation
+        M = EPModel(Q0, sites; r0=r0j)
+        if hps !== nothing && Ggood === nothing
+            # first point with hp flags: apply the in-place :sites/:r0
+            # mutations BEFORE the site init, so the first point is
+            # initialised (and fitted) at θ₁'s values, not at whatever
+            # values the passed `sites` happen to carry
+            Gshell = _alloc_approx(M, Float64, backend)
+            for (k, h) in enumerate(hps)
+                (h.flag === :q0_scale || h.flag === :rebuild) && continue  # base already at θ₁
+                h.apply!(Gshell, _grid_comps(hps, θ)[k])
+            end
+        end
+        G = Ggood === nothing ? EPApprox(M; qr=qr, backend=backend) : warm_start(M, Ggood; backend=backend)
+        return (G, Ggood === nothing ? :fresh : :rebuild)
+    end
+    # hyperparameter-flagged point: apply each hp component in place
+    cs = _grid_comps(hps, θ)
+    flags = Symbol[]
+    fallback = false
+    for (k, h) in enumerate(hps)
+        h.flag === :rebuild && (fallback = true; break)
+        if h.flag === :q0_scale
+            try
+                h.apply!(G, cs[k])
+                push!(flags, :q0_scale)
+            catch            # pattern growth / type change → rebuild this point
+                fallback = true
+                break
+            end
+        else
+            h.apply!(G, cs[k])
+            push!(flags, h.flag)
+        end
+    end
+    if fallback
+        M = EPModel(Q0, sites; r0=r0j)
+        G = warm_start(M, Ggood; backend=backend)
+        return (G, :rebuild)
+    end
+    return (G, isempty(flags) ? :rebuild : (allequal(flags) ? flags[1] : :mixed))
+end
+
+# one grid point's fit: fit! plus the retry ladder (robust=:adaptive, then
+# damp, then power) when `retry` and the point did not converge
+function _fit_grid_point!(G, qr, base_kw, retry::Bool, damp0)
+    fit!(G; qr=qr, base_kw...)
+    if retry && G.status !== :converged
+        # robust=:adaptive (cheap adaptive fallback ladder) instead
+        # of the fixed 3201-node trapezoid of robust=true — the
+        # retries are per-site, so the 3201-node rule dominated the
+        # warm-sweep wall clock at large n (eval/warmstart.md)
+        for extra in ((robust=:adaptive,),
+                      (robust=:adaptive, damp=min(damp0, 0.5)),
+                      (robust=:adaptive, damp=min(damp0, 0.5), power=0.5))
+            fit!(G; qr=qr, merge(base_kw, extra)...)
+            G.status === :converged && break
+        end
+    end
+    return G
+end
+
+# one grid point end to end (update + fit), wrapped in the per-point guard
+# (#4): returns (G, path, err) — `path === nothing` when the point failed
+# before taking an update path, `err === nothing` on success
+function _run_grid_point!(G, Ggood, θ, base_of_θ, r0, q0k, r0k, hps, p,
+                          sites, backend, qr, base_kw, retry, damp0)
+    path = nothing
+    try
+        Q0 = _grid_base_of(base_of_θ, q0k, hps, θ)
+        r0j = _grid_r0_of(r0, r0k, hps, θ, p)
+        G, path = _apply_grid_point!(G, Ggood, hps, θ, Q0, r0j, sites, backend, qr)
+        _fit_grid_point!(G, qr, base_kw, retry, damp0)
+    catch e
+        return (G, path, e)
+    end
+    return (G, path, nothing)
+end
+
+# guarded per-point post-processing (#4): extract log_ml/mean/se, each
+# guarded — a failure records NaN where a value is unavailable and the sweep
+# continues. Returns whether every extraction succeeded (the point is "good").
+function _extract_grid_point!(G, j, logml, lastδ, status, μs, sds, p)
+    lml, ok_l = _extract_ok(() -> log_ml(G))
+    μv, ok_m = _extract_ok(() -> mean(G))
+    sdv, ok_s = _extract_ok(() -> se(G))
+    ok = ok_l && ok_m && ok_s
+    logml[j] = ok_l ? lml : NaN
+    lastδ[j] = G.lastδ
+    μs[:, j] .= ok_m ? μv : fill(NaN, p)
+    sds[:, j] .= ok_s ? sdv : fill(NaN, p)
+    status[j] = ok ? G.status : (G.status === :converged ? :error : G.status)
+    return ok
+end
+
+# record a point whose per-point processing threw (#4)
+function _record_grid_error!(j, logml, lastδ, status, μs, sds, p)
+    logml[j] = NaN
+    lastδ[j] = Inf
+    status[j] = :error
+    μs[:, j] .= 0.0
+    sds[:, j] .= 1.0
+    return nothing
+end
+
+# assemble the EPGridResult struct from the per-point record arrays
+function _assemble_grid_result(θs, perm, logml, lastδ, status, μs, sds, tsec, paths, G)
+    return EPGridResult(θs, perm, logml, lastδ, status, μs, sds, tsec, paths, G)
+end
+
 """
     ep_grid(θs, base_of_θ, sites; r0=nothing, hp=nothing, order=:given,
             strength=nothing, retry=true, verbose=true, backend=:auto,
@@ -423,32 +726,37 @@ spurious fixed points with garbage `log_ml` (flagged by `G.status`, see
 **Hyperparameter flags (`hp`)** — with `hp=nothing` (default) every point takes
 the `warm_start + rebuild!` path (a fresh `EPModel` per point, site parameters
 transplanted, state rebuilt). With `hp`, each entry flags ONE component of `θ`
-and the cheapest in-place update path is used per grid point (see
-[`set_Q0!`](@ref), [`set_r0!`](@ref)):
+and the cheapest in-place update path is used per grid point (the base-measure
+setters are internal: `GaussianEP.set_Q0!`, `GaussianEP.set_r0!`):
 
 - `hp=[:q0_scale]`: `base_of_θ(θ)` gives the new `Q0(θ)`; applied in place as
-  `set_Q0!(G, base_of_θ(θ))` — `Q ← Q + Q0(θ) − Q0_old`, one refactor, `logZ0`
-  resync, site params kept. If the pattern of `Q0(θ)` grows beyond
-  `pattern(Q)`, the point falls back to `warm_start + rebuild!`.
+  `GaussianEP.set_Q0!(G, base_of_θ(θ))` — `Q ← Q + Q0(θ) − Q0_old`, one
+  refactor, `logZ0` resync, site params kept. If the pattern of `Q0(θ)` grows
+  beyond `pattern(Q)`, the point falls back to `warm_start + rebuild!`.
 - `hp=[:r0]`: `r0` must be a function `θ -> r0(θ)`; applied as
-  `set_r0!(G, r0(θ))` — `r` and `μ = Σr` resync in place, no Q touch, no
-  refactor.
+  `GaussianEP.set_r0!(G, r0(θ))` — `r` and `μ = Σr` resync in place, no Q
+  touch, no refactor.
 - `hp=[(:sites, apply!)]`: `apply!(G, θv)` mutates the likelihood/site fields
-  in place (the hyperparameter-carrying likelihoods `GLik`, `PoisLikA`,
-  `SpikeSlabLik`, `BinomialLik` and `Site` are mutable; use `set_σ!`, `set_a!`,
-  `set_w!`, `set_τ2!`, `set_k!`, `set_n!`, `set_offset!`), e.g.
-  `(G, w) -> set_w!(G.model.sites[1].lik, w)`; the next `fit!` updates `Q`
-  through the EP site updates themselves — no rebuild at all. NB the sites are
-  mutated in place, so after the sweep the shared `sites` vector carries the
-  LAST grid point's values.
+  in place with [`set_lik_hyperpar!`](@ref) (the hyperparameter-carrying
+  likelihoods `GLik`, `PoisLikA`, `SpikeSlabLik`, `BinomialLik`, `HardSphere`,
+  `LaplaceLik`, `RepulseLik`, `TightConstraintLik` and `Site` are mutable;
+  settable names via `lik_hyperpar_names`), e.g.
+  `(G, w) -> set_lik_hyperpar!(G.model.sites[1].lik, :w, w)` or
+  `(G, o) -> foreach(s -> set_lik_hyperpar!(s, :offset, o), G.model.sites)`;
+  the next `fit!` updates `Q` through the EP site updates themselves — no
+  rebuild at all. NB the sites are mutated in place, so after the sweep the
+  shared `sites` vector carries the LAST grid point's values.
 - `hp=[:q0_pattern]` (aliases `:design`, `:structure`): pattern/design/
   latent-dimension change — always `warm_start + rebuild!`.
 
-With several entries, `θ` must be a tuple (or vector) of components, one per
-entry, in the same order — e.g. a mixed grid `θ = (τ, σ)` with
-`hp=[:q0_scale, (:sites, (G,σ) -> set_σ!(G.model.sites[1].lik, σ))]`; a
-single entry takes `θ` itself as the component (and `base_of_θ(θ)` is called
-with the full `θ` when no `:q0_scale`/`:q0_pattern` entry is present).
+With several entries, each grid point's `θ` may be a **tuple, vector, or any
+iterable** of components, one per entry, in the same order — e.g. a mixed
+grid `θ = (τ, σ)` (or `[τ, σ]`, or a row of a matrix) with
+`hp=[:q0_scale, (:sites, (G,σ) -> set_lik_hyperpar!(G.model.sites[1].lik, :σ, σ))]`;
+and `θs` itself may be a vector/range of such points **or a matrix whose ROWS
+are the grid points** (row-wise: point `j` is `θs[j, :]`). A single entry takes
+`θ` itself as the component (and `base_of_θ(θ)` is called with the full `θ`
+when no `:q0_scale`/`:q0_pattern` entry is present).
 
 Ordering — `order=:given` visits `θs` as given; `order=:strength` sorts by
 `strength(θ)` **descending** (pass `strength`, e.g. `θ -> θ` for a scalar
@@ -462,52 +770,49 @@ re-fitted in place with escalating fallbacks — `robust=:adaptive`, then also
 free one-pass under-resolution detector on the GH nodes plus a quadgk /
 mode-grid / quadratic ladder, instead of the fixed 3201-node trapezoid of
 `robust=true`, which costs 3201 `log_dens` evals per flagged site per cycle).
-A point that throws (e.g. `PosDefException`) is recorded with `status=:error`
-and the next point warm-starts from the last good one.
+
+**Per-point failures (#4) — the sweep never aborts at a single bad point.** A
+point that throws anywhere in its per-point processing (model update, `fit!`,
+or the post-processing `log_ml`/`mean`/`se`) is recorded with `status=:error`
+(or with the fit's own status `:spurious`/`:maxcycles`/`:diverged` when the
+fit ran but a post-processing value was unavailable — e.g. `se(G)` throws
+`DomainError` at a spurious fixed point with negative marginal variance),
+`paths[j]=:error` when it failed before taking an update path, `NaN` in
+`logml`/`μs`/`sds` where a value is unavailable (`Inf` `lastδ` when the fit
+itself threw), and the sweep CONTINUES with the next point warm-started from
+the last good one. When every point converges, results are exactly as before.
 
 `fit_kwargs...` are forwarded to every `fit!` call (`maxcycles`, `tol`, `damp`,
 `crit`, `power`, `parallel`, `batch`, `refresh`, ...).
 
-Returns a named tuple `(θs, visited, logml, lastδ, status, μs, sds, tsec, paths, G)`:
+Returns an [`EPGridResult`](@ref) struct (exported) with fields `θs`,
+`visited`, `logml`, `lastδ`, `status`, `μs`, `sds`, `tsec`, `paths`, `G`:
 per-point EP `log_ml`, residual, `status`, posterior mean/sd and wall time —
 all indexed by the ORIGINAL grid index, not the visiting order — plus
 `visited` (the visiting permutation), `paths` (which update path each point
 took: `:fresh` for the first visited point — its `:sites`/`:r0` components are
 applied in place before the site init, so it is fitted at θ₁'s values —, then
 `:q0_scale`, `:r0`, `:sites`, `:mixed` (several in-place paths), or `:rebuild`
-for the warm_start + rebuild! path, incl. pattern-growth fallbacks), and the
-last `EPApprox` `G`.
+for the warm_start + rebuild! path, incl. pattern-growth fallbacks; `:error`
+when the point failed before taking any update path), and the
+last `EPApprox` `G` (the last good one if the final points failed).
 """
 function ep_grid(θs, base_of_θ::Function, sites::Vector; r0=nothing, hp=nothing,
                  order=:given, strength=nothing, retry::Bool=true,
                  verbose::Bool=true, backend::Symbol=:auto, qr=QuadRule(20),
                  fit_kwargs...)
-    nθ = length(θs)
-    hps = hp === nothing ? nothing : _normalize_hp(hp, base_of_θ, r0)
-    # θ components: a single hp entry takes θ itself as the component
-    _comps(θ) = (hps === nothing || length(hps) == 1) ? (θ,) : (Tuple(θ)...,)
-    if hps !== nothing && length(hps) > 1
-        length(θs) > 0 && length(Tuple(first(θs))) == length(hps) ||
-            error("ep_grid: with $(length(hps)) hp entries each θ must be a tuple of $(length(hps)) components, got $(first(θs))")
-    end
+    # θ grid access (#5): `θs` may be a vector/range of per-point θ values —
+    # each θ a tuple, vector, or any iterable of components — or a MATRIX whose
+    # ROWS are the grid points (row-wise: point j is θs[j, :]). With 2+ hp
+    # entries the per-point components are read transparently from any of
+    # these forms (tuples and plain vectors/iterables alike).
+    nθ = _grid_nθ(θs)
+    hps = hp === nothing ? nothing : _hp_entries(hp, base_of_θ, r0)
+    _grid_validate_comps!(hps, θs, nθ)
     q0k = hps === nothing ? 0 : findfirst(h -> h.flag === :q0_scale || h.flag === :rebuild, hps)
     r0k = hps === nothing ? 0 : findfirst(h -> h.flag === :r0, hps)
-    _base_of(θ) = (q0k === nothing || q0k === 0) ? base_of_θ(θ) : base_of_θ(_comps(θ)[q0k])
-    _r0_of(θ, p) = r0 === nothing ? zeros(p) :
-                   r0 isa Function ? ((r0k === nothing || r0k === 0) ? r0(θ) : r0(_comps(θ)[r0k])) :
-                   Vector{Float64}(r0)
-    perm = if order === :given
-        collect(1:nθ)
-    elseif order === :strength
-        strength === nothing && error("ep_grid: order=:strength needs a `strength` function θ -> real (larger = stronger regularisation, visited first)")
-        sortperm([strength(θ) for θ in θs]; rev=true)
-    elseif order isa AbstractVector{<:Integer}
-        collect(Int, order)
-    else
-        error("ep_grid: `order` must be :given, :strength, or a permutation of 1:$nθ")
-    end
-    (length(perm) == nθ && allunique(perm)) || error("ep_grid: `order` must be a permutation of 1:$nθ")
-    p = size(_base_of(θs[perm[1]]), 1)
+    perm = _grid_perm(order, strength, θs, nθ)
+    p = size(_grid_base_of(base_of_θ, q0k, hps, _grid_θat(θs, perm[1])), 1)
     logml = Vector{Float64}(undef, nθ)
     lastδ = Vector{Float64}(undef, nθ)
     status = Vector{Symbol}(undef, nθ)
@@ -520,109 +825,58 @@ function ep_grid(θs, base_of_θ::Function, sites::Vector; r0=nothing, hp=nothin
     G = nothing       # current approximation (warm-started across points)
     Ggood = nothing   # last point that did not throw — the warm-start source
     for j in perm
-        θ = θs[j]
-        Q0 = _base_of(θ)
-        r0j = _r0_of(θ, p)
-        if hps === nothing || Ggood === nothing
-            # legacy / first point: (re)build the model and the approximation
-            M = EPModel(Q0, sites; r0=r0j)
-            if hps !== nothing && Ggood === nothing
-                # first point with hp flags: apply the in-place :sites/:r0
-                # mutations BEFORE the site init, so the first point is
-                # initialised (and fitted) at θ₁'s values, not at whatever
-                # values the passed `sites` happen to carry
-                Gshell = _alloc_approx(M, Float64, backend)
-                for (k, h) in enumerate(hps)
-                    (h.flag === :q0_scale || h.flag === :rebuild) && continue  # base already at θ₁
-                    h.apply!(Gshell, _comps(θ)[k])
-                end
-            end
-            G = Ggood === nothing ? EPApprox(M; qr=qr, backend=backend) : warm_start(M, Ggood; backend=backend)
-            paths[j] = Ggood === nothing ? :fresh : :rebuild
-        else
-            # hyperparameter-flagged point: apply each hp component in place
-            cs = _comps(θ)
-            flags = Symbol[]
-            fallback = false
-            for (k, h) in enumerate(hps)
-                h.flag === :rebuild && (fallback = true; break)
-                if h.flag === :q0_scale
-                    try
-                        h.apply!(G, cs[k])
-                        push!(flags, :q0_scale)
-                    catch            # pattern growth / type change → rebuild this point
-                        fallback = true
-                        break
-                    end
-                else
-                    h.apply!(G, cs[k])
-                    push!(flags, h.flag)
-                end
-            end
-            if fallback
-                M = EPModel(Q0, sites; r0=r0j)
-                G = warm_start(M, Ggood; backend=backend)
-                paths[j] = :rebuild
-            else
-                paths[j] = isempty(flags) ? :rebuild : (allequal(flags) ? flags[1] : :mixed)
-            end
-        end
+        θ = _grid_θat(θs, j)
         err = nothing
         tt = @elapsed begin
-            try
-                fit!(G; qr=qr, base_kw...)
-                if retry && G.status !== :converged
-                    # robust=:adaptive (cheap adaptive fallback ladder) instead
-                    # of the fixed 3201-node trapezoid of robust=true — the
-                    # retries are per-site, so the 3201-node rule dominated the
-                    # warm-sweep wall clock at large n (eval/warmstart.md)
-                    for extra in ((robust=:adaptive,),
-                                  (robust=:adaptive, damp=min(damp0, 0.5)),
-                                  (robust=:adaptive, damp=min(damp0, 0.5), power=0.5))
-                        fit!(G; qr=qr, merge(base_kw, extra)...)
-                        G.status === :converged && break
-                    end
-                end
-            catch e
-                err = e
-            end
+            # per-point failure guard (#4): _run_grid_point! wraps the whole
+            # update + fit + retry ladder in a try; on a throw the point is
+            # recorded and the sweep CONTINUES, rolling back to the last good
+            # approximation (warm start)
+            G, pj, err = _run_grid_point!(G, Ggood, θ, base_of_θ, r0, q0k, r0k,
+                                          hps, p, sites, backend, qr, base_kw,
+                                          retry, damp0)
+            paths[j] = pj === nothing ? :error : pj
+            err !== nothing && (Ggood === nothing || (G = Ggood))
         end
         if err === nothing
-            Ggood = G
-            logml[j] = log_ml(G)
-            lastδ[j] = G.lastδ
-            status[j] = G.status
-            μs[:, j] .= mean(G)
-            sds[:, j] .= se(G)
+            # per-point post-processing, each extraction guarded (#4) by
+            # _extract_grid_point!: a failure at ONE point — e.g. se(G)
+            # DomainError at a spurious fixed point with negative marginal
+            # variance, or an unavailable log_ml/mean — records the point as
+            # failed (status :error, or the fit's own
+            # :spurious/:maxcycles/:diverged status) with NaN where a value is
+            # unavailable, and the sweep CONTINUES
+            ok = _extract_grid_point!(G, j, logml, lastδ, status, μs, sds, p)
+            ok && (Ggood = G)
         else
-            logml[j] = NaN
-            lastδ[j] = Inf
-            status[j] = :error
-            μs[:, j] .= 0.0
-            sds[:, j] .= 1.0
+            _record_grid_error!(j, logml, lastδ, status, μs, sds, p)
         end
         tsec[j] = tt
         verbose && @info "  θ=$(θ)  logml=$(logml[j])  lastδ=$(lastδ[j])  status=$(status[j])  path=$(paths[j])  t=$(round(tt, digits=3))s"
     end
-    return (θs=θs, visited=perm, logml=logml, lastδ=lastδ, status=status,
-            μs=μs, sds=sds, tsec=tsec, paths=paths, G=G)
+    return _assemble_grid_result(θs, perm, logml, lastδ, status, μs, sds, tsec, paths, G)
 end
 
-# compact show for the ep_grid result (exact key set)
-function Base.show(io::IO, r::NamedTuple{(:θs, :visited, :logml, :lastδ, :status, :μs, :sds, :tsec, :paths, :G)})
-    n = length(r.θs)
+# compact show for the ep_grid result (EPGridResult — own type, no piracy)
+function Base.show(io::IO, r::EPGridResult)
+    n = length(r.visited)
     nc = count(==(:converged), r.status)
-    print(io, "EP grid over $n hyperparameter points: $nc/$n converged, logml range [",
-          round(minimum(filter(isfinite, r.logml)), sigdigits=4), ", ",
-          round(maximum(filter(isfinite, r.logml)), sigdigits=4), "]")
+    fin = filter(isfinite, r.logml)
+    if isempty(fin)          # every point failed (#4): no finite logml to show
+        print(io, "EP grid over $n hyperparameter points: $nc/$n converged, all points failed (NaN logml)")
+    else
+        print(io, "EP grid over $n hyperparameter points: $nc/$n converged, logml range [",
+              round(minimum(fin), sigdigits=4), ", ",
+              round(maximum(fin), sigdigits=4), "]")
+    end
     return nothing
 end
-Base.show(io::IO, ::MIME"text/plain", r::NamedTuple{(:θs, :visited, :logml, :lastδ, :status, :μs, :sds, :tsec, :paths, :G)}) = show(io, r)
+Base.show(io::IO, ::MIME"text/plain", r::EPGridResult) = show(io, r)
 
 # ---------------------------------------------------------------------------
 # Pretty-printing: compact summaries instead of dumping the raw arrays.
-# The results of glm_regpath / glm_autotune are plain named tuples, so we
-# specialise show on their exact key sets.
+# The results of glm_regpath / glm_autotune are the RegPath / AutoTuneResult
+# structs, so we specialise show on those types (not on NamedTuple).
 # ---------------------------------------------------------------------------
 
 # compact rendering of a vector of numbers (truncate long grids)
@@ -639,15 +893,20 @@ end
 Compact summary of a regularisation path: number of τ grid points, the τ
 grid, the log marginal likelihood per point, and the best τ (max logml).
 """
-function Base.show(io::IO, path::NamedTuple{(:τs, :μs, :sds, :logml, :μavg, :sdavg)})
-    k = argmax(path.logml)
+function Base.show(io::IO, path::RegPath)
+    fin = findall(isfinite, path.logml)          # failed points (#4) are NaN: skip them
+    k = isempty(fin) ? 0 : fin[argmax(path.logml[fin])]
     print(io, "GLM regpath over tau: $(length(path.τs)) points in [$(minimum(path.τs)), $(maximum(path.τs))]")
     print(io, "\n  tau grid: ", _compact_nums(path.τs))
     print(io, "\n  logml:    ", _compact_nums(path.logml))
-    print(io, "\n  best tau = $(path.τs[k]) with logml = $(path.logml[k])")
+    if k == 0
+        print(io, "\n  best tau = none (all grid points failed, logml = NaN)")
+    else
+        print(io, "\n  best tau = $(path.τs[k]) with logml = $(path.logml[k])")
+    end
     return nothing
 end
-Base.show(io::IO, ::MIME"text/plain", path::NamedTuple{(:τs, :μs, :sds, :logml, :μavg, :sdavg)}) = show(io, path)
+Base.show(io::IO, ::MIME"text/plain", path::RegPath) = show(io, path)
 
 """
     show(io, at)  # result of `glm_autotune`
@@ -655,9 +914,9 @@ Base.show(io::IO, ::MIME"text/plain", path::NamedTuple{(:τs, :μs, :sds, :logml
 Compact summary of an autotune result: the selected `τ_opt`, the log marginal
 likelihood at the optimum, and the size of the underlying τ path.
 """
-function Base.show(io::IO, at::NamedTuple{(:τ_opt, :G, :path)})
+function Base.show(io::IO, at::AutoTuneResult)
     print(io, "GLM autotune: tau_opt = $(at.τ_opt), logml at tau_opt = $(maximum(at.path.logml)) ",
           "(max over a $(length(at.path.τs))-point tau path)")
     return nothing
 end
-Base.show(io::IO, ::MIME"text/plain", at::NamedTuple{(:τ_opt, :G, :path)}) = show(io, at)
+Base.show(io::IO, ::MIME"text/plain", at::AutoTuneResult) = show(io, at)

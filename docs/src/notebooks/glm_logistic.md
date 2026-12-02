@@ -137,12 +137,14 @@ nothing
 ## 4. Empirical-Bayes autotuning of τ
 
 `glm_autotune` runs the regularisation path and refits at the τ that
-maximises the EP log marginal likelihood, returning `(τ_opt, G, path)`.
+maximises the EP log marginal likelihood, returning an `AutoTuneResult`
+with fields `τ_opt`, `G`, `path`.
 
 %%
 
 ````julia
-(τ_opt, G_opt, path2) = glm_autotune(X, y, Logit(), 1e-3, 10.0; nsteps = 12)
+at = glm_autotune(X, y, Logit(), 1e-3, 10.0; nsteps = 12)
+τ_opt, G_opt, path2 = at.τ_opt, at.G, at.path
 println("τ_opt = $(round(τ_opt, digits = 4)),  log_ml(G_opt) = $(round(log_ml(G_opt), digits = 4))")
 println("max |mean(G_opt) − mean(G)| = $(round(maximum(abs.(mean(G_opt) .- mean(G))), digits = 4))")
 nothing

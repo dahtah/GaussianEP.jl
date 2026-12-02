@@ -60,8 +60,12 @@ using Random, ForwardDiff
         @test abs(q.Σ[1,1] - t.Σ[1,1]) < 1e-12
         @test abs(q.lz - t.lz) < 1e-12
     end
-    # rank > 1 cavity rejected
-    @test_throws ArgumentError GaussianEP.cavity_quadratic_moments(Logit(), true, [0.1, 0.2], [1.0 0.0; 0.0 1.0])
+    # rank-2 cavity supported, and exact on a Gaussian likelihood (vector obs)
+    q2 = GaussianEP.cavity_quadratic_moments(GaussLik(), [0.4, -0.2], [0.1, 0.2], [1.0 0.3; 0.3 2.0])
+    t2 = GaussianEP.tilted_moments(GaussLik(), [0.4, -0.2], [0.1, 0.2], [1.0 0.3; 0.3 2.0], QuadRule(20))
+    @test abs(q2.lz - t2.lz) < 1e-10
+    @test maximum(abs.(q2.μ .- t2.μ)) < 1e-10
+    @test maximum(abs.(Matrix(q2.Σ) .- Matrix(t2.Σ))) < 1e-10
 end
 
 @testset "cavity_quadratic_moments_structural" begin
@@ -105,8 +109,9 @@ end
         @test dr[1] ≈ ℓ1 - m*ℓ2 atol=1e-12   # ri = ∇log fᵢ(m) − m·∇²log fᵢ(m)
         @test isfinite(lz)
     end
-    # rank > 1 cavity rejected
-    @test_throws ArgumentError GaussianEP.cavity_quadratic_moments(Logit(), true, [0.1, 0.2], [1.0 0.0; 0.0 1.0])
+    # rank-2 cavity supported (returns a d×d Σ)
+    q2 = GaussianEP.cavity_quadratic_moments(GaussLik(), [0.4, -0.2], [0.1, 0.2], [1.0 0.3; 0.3 2.0])
+    @test size(q2.Σ) == (2, 2) && isfinite(q2.lz) && all(isfinite, q2.μ)
 end
 
 @testset "ep_moments_quadratic" begin
@@ -148,7 +153,9 @@ end
     # fractional EP with quadratic moments also runs
     Gpw = ep(Ml; moments=:quadratic, power=0.5, maxcycles=200, tol=1e-6, verbose=false)
     @test all(isfinite, mean(Gpw)) && isfinite(log_ml(Gpw))
-    # rank-2 sites are rejected in this mode
+    # rank-2 sites are SUPPORTED in this mode (rank-d cavity_quadratic_moments):
+    # the gas model runs and stays finite
     Mg = gas_model(4, 2; β=1.0)
-    @test_throws ArgumentError ep(Mg; moments=:quadratic, maxcycles=2, verbose=false)
+    Gq2 = ep(Mg; moments=:quadratic, maxcycles=50, verbose=false)
+    @test all(isfinite, mean(Gq2)) && isfinite(log_ml(Gq2))
 end

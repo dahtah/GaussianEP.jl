@@ -92,12 +92,14 @@ a full `Q`, `SparseState` for a sparse `Q0`). Constructed empty; run `fit!`
 `Q0` with `backend=:sparse` throws an `ArgumentError`, use `:auto`/`:dense`).
 `moments=:quadratic` selects the quadratic site moments
 (`cavity_quadratic_moments`, src/moments.jl: 2nd-order Taylor expansion of the
-log-tilted density at the cavity mean) for the site initialisation
-(rank-1 sites only) instead of the quadrature moments.
+log-tilted density at the cavity mean) for the site initialisation (any rank)
+instead of the quadrature moments.
 """
-mutable struct EPApprox{T,M<:EPModel}
+mutable struct EPApprox{T,M<:EPModel,S<:AbstractEPState}
     model :: M
-    state :: AbstractEPState
+    state :: S   # concrete state type as a parameter: every G.state read in
+                 # generic code (cavity/apply_site!/accessors) then infers
+                 # concretely instead of dispatching on AbstractEPState
     Qi :: Vector{Matrix{T}}
     ri :: Vector{Vector{T}}
     logz :: Vector{T}
@@ -168,6 +170,25 @@ cheap there, while `cov(G)` throws an `ArgumentError` (materialize the full
 matrix explicitly with `Matrix(cov(G.state))` if you really need it).
 """
 se(G::EPApprox) = sqrt.(marginal_variances(G))
+
+"""
+    safe_se(G::EPApprox) -> Vector{Float64}
+
+Like [`se`](@ref) but never throws: entries are `NaN` wherever a marginal
+variance is negative or non-finite — which happens at spurious fixed points
+(check `G.status` / [`log_ml_ub`](@ref)). For sweep code that must not abort
+at a single bad grid point; `ep_grid` uses guarded per-point extraction
+internally and records such points as failed (`status=:error`, NaN fields)
+instead of calling this.
+"""
+function safe_se(G::EPApprox)
+    v = try
+        marginal_variances(G)
+    catch
+        return fill(NaN, dim(G))
+    end
+    return map(x -> (isfinite(x) && x > 0) ? sqrt(x) : NaN, v)
+end
 dim(G::EPApprox) = dim(G.state)
 nsites(G::EPApprox) = nsites(G.model)
 
@@ -196,6 +217,98 @@ function safe_log_partition(Λ::AbstractMatrix, λ::AbstractVector)
     .5*(d*log(2π) - sum(log, v) + sum((F.vectors'λ).^2 ./ v))
 end
 
+# --- base-measure log-partition, pseudo-determinant convention for PSD-singular
+# Q0 (intrinsic GMRFs — src/intrinsic.jl) ---
+# Returns (logZ0, isPD). PD base → the ordinary partition. PSD-singular base
+# (null eigenvalues |λ| ≤ tol) → pseudo-determinant convention: null eigenvalues
+# are EXCLUDED from the logdet and the quadform is taken with the Moore–Penrose
+# pseudo-inverse; r0 must be ⟂ null(Q0), otherwise the ε-regularised partition
+# ½(p log2π − logdet(Q0+εI) + r0'(Q0+εI)⁻¹r0) diverges and the constrained model
+# is improper (for constraint-spanning null spaces this is exactly C'r0 ≠ 0 —
+# see check_constraints, src/intrinsic.jl) → ArgumentError. Genuinely indefinite
+# base → legacy clamped bookkeeping (unchanged behavior).
+# With this convention the EP identity log_ml = logZ(Q,r) − logZ0 + Σᵢ logzᵢ
+# extends verbatim to intrinsic models: as the constraint-site σ → 0,
+# log_ml(G) converges to the intrinsic (pseudo-determinant) evidence.
+function _base_logZ0(Q0::AbstractMatrix, r0::AbstractVector)
+    Q = Matrix{Float64}(Q0)
+    r = Vector{Float64}(r0)
+    F = eigen(Symmetric(Q))
+    λ = F.values
+    tol = 100*eps()*max(maximum(λ), 1e-300)
+    rn = F.vectors' * r
+    if minimum(λ) > tol                       # PD: ordinary partition
+        return (0.5*(length(r)*log(2π) - sum(log, λ) + sum(rn.^2 ./ λ)), true)
+    elseif minimum(λ) >= -tol                # PSD-singular: pseudo convention
+        null = λ .<= tol
+        if any(abs.(rn[null]) .> 1e-8*max(1.0, norm(r)))
+            throw(ArgumentError(
+                "improper base measure: r0 has a component in null(Q0) (for a constraint " *
+                "matrix C spanning null(Q0) this is C'r0 ≠ 0) — the constrained posterior is " *
+                "improper. Project r0 onto the constraint set (EPModel(...; constraints=C, " *
+                "project_r0=true)) or fix the model."))
+        end
+        return (0.5*(length(r)*log(2π) - sum(log, λ[.!null]) + sum(rn[.!null].^2 ./ λ[.!null])), false)
+    else                                      # indefinite: legacy clamped bookkeeping
+        v = clamp.(λ, 1e-300, Inf)
+        return (0.5*(length(r)*log(2π) - sum(log, v) + sum(rn.^2 ./ v)), false)
+    end
+end
+# sparse Q0: CHOLMOD fast path when PD (never densified); dense eigen fallback
+# when singular. NB: CHOLMOD's ldlt can SUCCEED on a PSD-singular matrix (zero
+# pivot is allowed in LDL') — detected via a non-finite logdet — so the PD test
+# is `isfinite(logdet(F))`, not just "did not throw".
+function _base_logZ0(Q0::SparseMatrixCSC, r0::AbstractVector)
+    F = try
+        ldlt(Symmetric(Q0))
+    catch e
+        (e isa PosDefException || e isa ZeroPivotException) || rethrow()
+        return _base_logZ0(Matrix(Q0), Vector{Float64}(r0))
+    end
+    ld = logdet(F)
+    if isfinite(ld)
+        return (0.5*(length(r0)*log(2π) - ld + dot(r0, F \ r0)), true)
+    end
+    return _base_logZ0(Matrix(Q0), Vector{Float64}(r0))
+end
+_base_logZ0_val(Q0, r0) = first(_base_logZ0(Q0, r0))
+
+# is Q0 positive definite? (cheap cholesky/ldlt probe; used to decide whether the
+# post-init PD check of the EPApprox constructor applies)
+function _Q0_is_pd(Q0::SparseMatrixCSC)
+    F = try
+        ldlt(Symmetric(Q0))
+    catch e
+        (e isa PosDefException || e isa ZeroPivotException) || rethrow()
+        return false
+    end
+    return isfinite(logdet(F))
+end
+_Q0_is_pd(Q0::AbstractMatrix) = isposdef(Symmetric(Matrix{Float64}(Q0)))
+
+# is the state's accumulated Q = Q0 + Σᵢ Aᵢ'QᵢAᵢ positive definite? Checked on the
+# RAW Q (before any projecting sync!) — a plain cholesky/ldlt probe, so a singular
+# Q is not masked by sync!'s PSD-clamp projection
+function _raw_Q_pd(st::DenseState)
+    try
+        cholesky(Symmetric(st.Q)); return true
+    catch e
+        e isa PosDefException || rethrow()
+        return false
+    end
+end
+function _raw_Q_pd(st::SparseState)
+    Q = getfield(st, :Q)
+    F = try
+        ldlt(Symmetric(Q))
+    catch e
+        (e isa PosDefException || e isa ZeroPivotException) || rethrow()
+        return false
+    end
+    return isfinite(logdet(F))
+end
+_raw_Q_pd(st::CholeskyState) = true   # factor-based: the placeholder shift masks it; best-effort
+
 # Initialise with one parallel EP step at a FIXED UNIT cavity (m=0, S=I) per
 # site — exactly like the legacy GLMApprox (src/gaussian_posterior.jl:44,
 # hybrid_moments(S,i,0,1)) — projecting each site's natural-parameter change
@@ -220,8 +333,8 @@ function _alloc_approx(M::EPModel, ::Type{T}, backend::Symbol) where T
     Qi = Vector{Matrix{T}}(undef, n)
     ri = Vector{Vector{T}}(undef, n)
     ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}())
-    logZ0 = T(safe_log_partition(M.Q0, M.r0))   # cached: log_ml is O(p) (perf_gap.md §7.4); sparse Q0 via CHOLMOD, not densified
-    return EPApprox{T,typeof(M)}(M, st, Qi, ri, zeros(T, n), logZ0, T(Inf), :unfit, ws)
+    logZ0 = T(_base_logZ0_val(M.Q0, M.r0))   # cached: log_ml is O(p) (perf_gap.md §7.4); sparse Q0 via CHOLMOD, not densified; PSD-singular Q0 → pseudo-determinant convention (src/intrinsic.jl)
+    return EPApprox{T,typeof(M),typeof(st)}(M, st, Qi, ri, zeros(T, n), logZ0, T(Inf), :unfit, ws)
 end
 
 function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature)
@@ -241,17 +354,74 @@ function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, pow
         st.jacobi = true
         freeze!(st)
     end
-    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments)
+    q0_pd = _Q0_is_pd(M.Q0)          # computed once, shared with _init_sites! (drop guard)
+    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments, q0_pd)
     if st isa SparseState
         thaw!(st)                    # folds all init updates in: one refactor
         st.jacobi = false
+    end
+    # improper-posterior guard: with a singular (intrinsic) Q0 the state starts
+    # from a pseudo/shifted factor; after the site init, Q must be PD — otherwise
+    # neither the constraint sites nor the likelihood sites pin null(Q0).
+    # Checked on the raw accumulated Q BEFORE sync! (whose PSD-clamp projection
+    # would mask a singular Q).
+    if !q0_pd && !_raw_Q_pd(st)
+        throw(ArgumentError(
+            "improper posterior: Q0 is singular and the sites (incl. constraint sites from " *
+            "add_constraint!) do not pin its null space — Q = Q0 + Σᵢ Aᵢ'QᵢAᵢ is not positive " *
+            "definite. Add constraints spanning null(Q0) (EPModel(...; constraints=C)) or " *
+            "likelihood sites that pin the remaining directions."))
     end
     sync!(st)
     return G
 end
 
-function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature) where {ST<:AbstractEPState, T}
-    for i in 1:nsites(M)
+# Loud handling of a DROPPED init-phase site update (see Q0_INIT_GUARD.md at the
+# repo root): apply_site! returned nothing (PD backtracking exhausted, a'Σa <= 0,
+# or LU failure) while the site parameters Qi[i]/ri[i] KEEP their proposed values —
+# the accumulated Q then lacks A'QiA, so every later cavity (which removes Qi from
+# Q) is inconsistent and the posterior is silently wrong. With a near-singular
+# but cholesky-PD Q0 on the dense backend this happens when an up-site along a
+# near-null direction deflates a'Σa to <= 0 through Woodbury cancellation
+# (Σ -= (δq/K)(Σa)(Σa)' with s·δq >> 1), so later sites in that direction are
+# dropped. Throw when the result would be wrong (Q0 passes the PD probe — no
+# placeholder, nothing pins the lost direction); @warn in the intrinsic
+# placeholder regime (singular Q0, src/intrinsic.jl), where a constraint site
+# pins null(Q0) at the post-init sync and EP re-estimates the site — the EPApprox
+# constructor's post-init PD guard still throws if nothing pins null(Q0).
+function _init_update_dropped!(M::EPModel, i::Int, s::Float64, singular_Q0::Bool)
+    site = M.sites[i]
+    what = "site $i (likelihood $(typeof(site.lik)), A of size $(size(site.A)))"
+    why = isfinite(s) ? "a'Σa = $s (state not PD in the site's row direction)" :
+                        "rank-$(size(site.A,1)) PD backtracking exhausted (|δr| too large or K not PD)"
+    if singular_Q0
+        @warn "EP init dropped the site update for $what — $why. The placeholder state of a " *
+              "singular Q0 lost PD in the site's row direction; the site parameters were kept " *
+              "but NOT applied to Q. Benign when the accumulated Q is still PD (e.g. a " *
+              "constraint site pins null(Q0) at the post-init sync and EP re-estimates the " *
+              "dropped site in the first cycles); otherwise the EPApprox constructor throws " *
+              "an improper-posterior ArgumentError." maxlog=1
+    else
+        throw(ArgumentError(
+            "EP init dropped the site update for $what — $why. Q0 is near-singular (it passes " *
+            "the PD probe, but the state lost PD in the site's row direction, typically after " *
+            "Woodbury cancellation along a near-null direction of Q0), and the site parameters " *
+            "were kept while NOT being applied to Q — the posterior would be silently wrong. " *
+            "Regularize Q0 (add a small ridge) or pin its near-null directions with constraint " *
+            "sites (EPModel(...; constraints=C), src/intrinsic.jl)."))
+    end
+    return nothing
+end
+
+function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature, q0_pd::Union{Bool,Nothing}=nothing) where {ST<:AbstractEPState, T}
+    singular_Q0 = q0_pd === nothing ? !_Q0_is_pd(M.Q0) : !q0_pd   # placeholder regime (singular Q0)
+    # constraint sites (TightConstraintLik, src/intrinsic.jl) are initialised
+    # FIRST: with a singular Q0 the state holds a pseudo-inverse placeholder, and
+    # the constraint ridge is what makes Q PD — applying it first keeps the
+    # subsequent Woodbury updates well-conditioned
+    order = vcat(findall(s -> s.lik isa TightConstraintLik, M.sites),
+                 findall(s -> !(s.lik isa TightConstraintLik), M.sites))
+    for i in order
         s = M.sites[i]
         A = s.A
         d = size(A, 1)
@@ -273,22 +443,27 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
             Qi[i] = fill(qi, 1, 1)
             ri[i] = [ri_i]
             a = _rowvec(A)
+            s = NaN
             if st isa SparseState
                 # frozen during init: qi >= 0 (PSD-projected) hits the
                 # up-site fast path — no per-site solve (see EPApprox ctor)
                 applied = apply_site!(st, a, qi, ri_i)
             else
                 Sa = _Σa_into!(ws.Sa, st, a)      # buffered matvec (perf_alloc.md §3)
-                applied = apply_site!(st, a, qi, ri_i, Sa, dot(a, Sa))
+                s = dot(a, Sa)
+                applied = apply_site!(st, a, qi, ri_i, Sa, s)
             end
             if applied !== nothing             # backtracked init: keep what was applied
                 Qi[i][1, 1], ri[i][1] = applied
+            else                               # dropped init update: make it loud (Q0_INIT_GUARD.md)
+                _init_update_dropped!(M, i, s, singular_Q0)
             end
         else
-            moments === :quadratic && throw(ArgumentError("moments=:quadratic supports rank-1 sites only, got rank $d"))
             S = Symmetric(Matrix{T}(I, d, d))   # fixed unit cavity in ξ-space ...
             mv = zeros(T, d)                    # ... at m = 0 (η-space mean = off)
-            z, lzt, μt, Σt = tilted_moments(s.lik, s.y, mv .+ off, S, qr, stein=stein, power=power)
+            z, lzt, μt, Σt = moments === :quadratic ?
+                cavity_quadratic_moments(s.lik, s.y, mv .+ off, S; power=power) :
+                tilted_moments(s.lik, s.y, mv .+ off, S, qr, stein=stein, power=power)
             Λc = pd_inv(S)
             λc = Λc * mv
             Qp = pd_inv(Symmetric(Σt))
@@ -299,6 +474,8 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
             applied = apply_site!(st, A, Qi[i], ri[i])
             if applied !== nothing
                 Qi[i], ri[i] = applied
+            else                               # dropped init update: make it loud (Q0_INIT_GUARD.md)
+                _init_update_dropped!(M, i, NaN, singular_Q0)
             end
         end
     end
@@ -347,9 +524,12 @@ _has_analytic_rule(lik, power) = false
 #   false/:off  — no fallback (default)
 #   true/:trap  — legacy behavior: moment_disagreement vs a trap_rule(8,801),
 #                 recompute with trap_rule(8,3201) when it exceeds robust_tol
-#   :adaptive   — one-pass detector on the GH nodes (_gh_underresolved, free)
-#                 + cheap fallback ladder (_adaptive_fallback_1d: quadgk /
-#                 mode-centered grid / quadratic moments)
+#   :adaptive   — one-pass detector on the quadrature nodes (_gh_underresolved
+#                 rank 1 / _gh_underresolved_d rank d, free) + cheap fallback
+#                 ladder (_adaptive_fallback_1d rank 1: quadgk / mode-centered
+#                 grid / quadratic; _adaptive_fallback_d rank d=2,3: tilted
+#                 mode by safeguarded Newton / mode-centered refined tensor
+#                 trapezoid / Smolyak base=:trap / quadratic moments)
 _robust_mode(r::Bool) = r ? :trap : :off
 function _robust_mode(r::Symbol)
     r === :off || r === :trap || r === :adaptive ||
@@ -392,7 +572,14 @@ function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float
     end
     Qp = 1 / Σt[1, 1]; rp = Qp * (μt[1] - off)   # ξ-space natural param (μt is the η-space mean)
     Λc = 1 / s2; λc = Λc * m1
-    dQ = [Qp - Λc;;]; dr = [rp - λc]
+    if s.lik isa TightConstraintLik
+        # cancellation-free closed form for the Gaussian constraint kernel
+        # (see _hot1d_compute!): Qp − Λc = power/σ², rp − λc = power·y/σ²
+        dQ = fill(power / s.lik.σ^2, 1, 1)
+        dr = [power * s.y / s.lik.σ^2]
+    else
+        dQ = [Qp - Λc;;]; dr = [rp - λc]
+    end
     if power == 1.0
         lz = lzt + _logpart1(Λc, λc) - _logpart1(Qp, rp)
     else
@@ -421,31 +608,16 @@ function _Σa_into!(buf::Vector{Float64}, st::CholeskyState, a::AbstractVector)
 end
 _Σa_into!(buf::Vector{Float64}, st::CholeskyState, a::AbstractSparseVector) = copyto!(buf, st.C \ a)
 _Σa_into!(buf::Vector{Float64}, st::AbstractEPState, a::AbstractVector) = copyto!(buf, Σa(st, a))
-# SparseState: one CHOLMOD solve directly into the buffer (refreshes the
-# factor if stale) — ldiv! avoids the allocate-then-copy of `F \ a`
+# SparseState: one CHOLMOD solve directly into the buffer (refreshes the factor
+# if stale), routed through the state's reusable per-thread dense workspaces —
+# plain ldiv! would let cholmod_l_solve2 allocate two dense p-vectors per call
+# (~32 kB/site at p=1000, 56% of the sparse GLM cycle; #7a of perf_profile_v2.md).
+# Sparse site rows (and non-contiguous views) are densified into the workspace
+# scratch first (solve2 needs a dense RHS) — reused across sites, no per-site
+# p-allocation.
 function _Σa_into!(buf::Vector{Float64}, st::SparseState, a::AbstractVector)
     ensure_fresh!(st)
-    LinearAlgebra.ldiv!(buf, getfield(st, :F), a)
-    return buf
-end
-# sparse site rows (e.g. unary GMRF sites): ldiv! needs a strided RHS, so
-# densify into the state's scratch vector (reused — no per-site p-allocation)
-# and solve in place
-function _Σa_into!(buf::Vector{Float64}, st::SparseState, a::AbstractSparseVector)
-    ensure_fresh!(st)
-    p = size(st.Q, 1)
-    ad = getfield(st, :ad)
-    if length(ad) < p
-        ad = zeros(Float64, p)
-        setfield!(st, :ad, ad)
-    end
-    fill!(ad, 0.0)
-    ii, vv = findnz(a)
-    @inbounds for k in eachindex(ii)
-        ad[ii[k]] = vv[k]
-    end
-    LinearAlgebra.ldiv!(buf, getfield(st, :F), ad)
-    return buf
+    return _solve_a_into!(buf, st, a)
 end
 
 # Fused rank-1 site update + apply (hot path, power == 1): scalar cavity
@@ -550,6 +722,15 @@ function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Boo
     end
     Qp = 1 / σ2t; rp = Qp * (μt - off)   # ξ-space natural param (μt is the η-space tilted mean)
     dq = Qp - Λc; dr = rp - λc
+    if s.lik isa TightConstraintLik
+        # Gaussian kernel (src/intrinsic.jl): the inclusion–deletion update is
+        # exact and cancellation-free in closed form — Qp − Λc = 1/σ² and
+        # rp − λc = y/σ² identically (hot path has power = 1). Forming them as
+        # differences of the ~1/σ² cavity quantities loses all precision at
+        # σ ≲ 1e-7·scale; lz below keeps the cavity computation (evidence only).
+        dq = 1 / s.lik.σ^2
+        dr = s.y / s.lik.σ^2
+    end
     lz = lzt + _logpart1(Λc, λc) - _logpart1(Qp, rp)
     isfinite(lz) || (lz = 0.0)
     δq = damp * (dq - qi)
@@ -593,16 +774,43 @@ function _hot1d_apply!(G::EPApprox, i, a::AV, st::ST, δq, δr, lz, sa2, use_cac
     return
 end
 
+# rank-d tilted moments with the robust=:adaptive detector + fallback ladder
+# (or moments=:quadratic), normalized to a concrete (z, lz, μ, Σ) tuple.
+# rmode=:adaptive: one-pass detector on the nodes already evaluated by
+# _tilted_quad_diag (free — no second quadrature); when it fires
+# (_gh_underresolved_d), recompute with the rank-d ladder
+# (_adaptive_fallback_d: tilted mode by safeguarded Newton → mode-centered
+# refined tensor trapezoid → Smolyak base=:trap → quadratic moments), with
+# lz from the best computation. Analytic-rule likelihoods (GaussLik) never
+# need it. rmode=:off/:trap: plain quadrature (legacy :trap is rank-1 only,
+# unchanged).
+function _site_tilted_rankd(lik, y, m, S, qr::QuadRule, stein::Bool, power::Float64, rmode::Symbol, moments::Symbol)
+    d = length(m)
+    if moments === :quadratic
+        return _concrete_tm(cavity_quadratic_moments(lik, y, m, S; power=power))
+    end
+    if rmode === :adaptive && !_has_analytic_rule(lik, power) && d <= 3
+        t = _tilted_quad_diag(Val(d), lik, y, m, S, qr, stein, power)
+        k1 = qr.grid === nothing ? length(qr.x) : length(qr.w)
+        npts = qr.grid === nothing ? k1^d : length(qr.w)
+        if _gh_underresolved_d(t.ess, t.amax, t.reff, t.grange, k1, npts, d)
+            lz, μ, Σ = _adaptive_fallback_d(lik, y, m, S, power)
+            return (z=exp(lz), lz=lz, μ=Vector{Float64}(μ), Σ=Matrix{Float64}(Σ))
+        end
+        return (z=Float64(t.z), lz=Float64(t.lz), μ=Vector{Float64}(t.μ), Σ=Matrix{Float64}(t.Σ))
+    end
+    return _concrete_tm(tilted_moments(lik, y, m, S, qr, stein=stein, power=power))
+end
+
 function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Float64=1.0, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, moments::Symbol=:quadrature)
     rmode = _robust_mode(robust)
     if size(G.model.sites[i].A, 1) == 1
         return _site_update_1d(G, i, qr, stein, power, rmode, robust_tol, moments)
     end
-    moments === :quadratic && throw(ArgumentError("moments=:quadratic supports rank-1 sites only, got rank $(size(G.model.sites[i].A, 1))"))
     s = G.model.sites[i]
     off = s.offset                   # η = A*x + off: tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
-    z, lzt, μt, Σt = _concrete_tm(tilted_moments(s.lik, s.y, cv.m .+ off, cv.S, qr, stein=stein, power=power))
+    z, lzt, μt, Σt = _site_tilted_rankd(s.lik, s.y, cv.m .+ off, cv.S, qr, stein, power, rmode, moments)
     if !isfinite(lzt) || !all(isfinite, μt) || !all(isfinite, Σt) || !all(isfinite, cv.m) || !all(isfinite, cv.S)
         # degenerate quadrature / drifted state: no-op site update (dQ = dr = 0,
         # lz = 0) instead of poisoning Q with garbage natural parameters
@@ -613,8 +821,16 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
     rp = Qp * (μt .- off)            # ξ-space natural param (μt is the η-space tilted mean)
     Λc = pd_inv(Symmetric(cv.S))
     λc = Λc * cv.m
-    dQ = Qp - Λc
-    dr = rp - λc
+    if s.lik isa TightConstraintLik
+        # cancellation-free closed form for the Gaussian constraint kernel
+        # (rank-d, see _hot1d_compute!): Qp − Λc = power/σ²·I, rp − λc = power·y/σ²
+        d = size(s.A, 1)
+        dQ = (power / s.lik.σ^2) * Matrix{Float64}(I, d, d)
+        dr = power .* Vector{Float64}(s.y) ./ s.lik.σ^2
+    else
+        dQ = Qp - Λc
+        dr = rp - λc
+    end
     # evidence term: always computed with the true factor against the full
     # cavity (power=1), so log_ml estimates the evidence of the unchanged
     # target even under fractional EP
@@ -622,7 +838,7 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
         lz = lzt + safe_log_partition(Λc, λc) - safe_log_partition(Qp, rp)
     else
         cv1 = cavity(G, i, 1.0)
-        _, lzt1, μt1, Σt1 = _concrete_tm(tilted_moments(s.lik, s.y, cv1.m .+ off, cv1.S, qr, stein=stein, power=1.0))
+        _, lzt1, μt1, Σt1 = _site_tilted_rankd(s.lik, s.y, cv1.m .+ off, cv1.S, qr, stein, 1.0, rmode, :quadrature)
         Qp1 = pd_inv(Symmetric(Σt1))
         rp1 = Qp1 * (μt1 .- off)
         Λc1 = pd_inv(Symmetric(cv1.S))
@@ -733,20 +949,24 @@ Run expectation propagation on `G` in place until convergence (or
 uses Stein/autodiff moments for rank-1
 sites, `power=α` is fractional EP (target unchanged), `resync` is how often
 (in cycles) the state is resynced from `Q` (Woodbury drift), `robust` selects
-the robust integration mode for rank-1 sites (see [`ep`](@ref)):
+the robust integration mode for quadrature sites, rank 1 and rank d = 2, 3
+alike (see [`ep`](@ref)):
 `false`/`:off` = none (default), `true`/`:trap` = recompute with
 `trap_rule(8,3201)` when `moment_disagreement` against `qr` exceeds
-`robust_tol`, `:adaptive` = free one-pass detector on the GH nodes
-(`_gh_underresolved`) + cheap fallback ladder (`_adaptive_fallback_1d`:
-adaptive quadgk / mode-centered 65-node grid / quadratic moments — tens of
-evals instead of 3201 nodes; `lz` from the best computation keeps `log_ml`
-honest). `moments=:quadratic` uses the quadratic site moments
-(`cavity_quadratic_moments`, src/moments.jl): each rank-1 site update matches
+`robust_tol` (rank-1 legacy), `:adaptive` = free one-pass detector on the
+quadrature nodes (`_gh_underresolved` / `_gh_underresolved_d`) + cheap
+fallback ladder (`_adaptive_fallback_1d` / `_adaptive_fallback_d`:
+adaptive quadgk / mode-centered 65-node grid / quadratic moments rank 1;
+safeguarded-Newton mode / mode-centered refined tensor trapezoid / Smolyak
+base=:trap / quadratic moments rank d — tens-to-hundreds of evals instead of
+3201 or 401² nodes; `lz` from the best computation keeps `log_ml` honest). `moments=:quadratic` uses the quadratic site moments
+(`cavity_quadratic_moments`, src/moments.jl): each site update matches
 the Gaussian of the 2nd-order Taylor expansion of the log-tilted density at
 the cavity mean — site precision `−α·∇²log fᵢ(m)` plus a gradient shift, a
-quasi-Newton update — instead of the exact tilted moments. Exact on Gaussian
-targets, useful for debugging and as an initialisation (rank-1 sites only;
-the cached-marginal mode is disabled in this mode). Convergence is measured
+quasi-Newton update — instead of the exact tilted moments (rank 1 and
+rank d = 2, 3 alike). Exact on Gaussian
+targets, useful for debugging and as an initialisation (the cached-marginal
+mode is disabled in this mode). Convergence is measured
 on both the mean and the site natural parameters. `verbose=true` (default)
 prints a one-line
 convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
@@ -1078,7 +1298,7 @@ function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr:
     n = nsites(G)
     for c in 1:maxcycles
         _pre_sweep!(st, G, ws, avs, false, false, c, resync)
-        crit === :rel && _post_sd!(ws.sd, st)
+        crit === :rel && _post_sd!(ws.sd, st, c, resync)
         δsite = batch > 0 ?
             _sweep_batch!(G, st, avs, batch, qr, stein, damp, power, rmode, robust_tol, moments) :
             _sweep_sequential!(G, st, avs, qr, stein, damp, power, rmode, robust_tol, moments)
@@ -1107,7 +1327,7 @@ function _fit_cached_loop!(G::EPApprox, st::AbstractEPState, avs; qr::QuadRule, 
     for c in 1:maxcycles
         refresh_now = force_refresh || (c - 1) % refresh == 0
         _pre_sweep!(st, G, ws, avs, true, refresh_now, c, resync)
-        crit === :rel && _post_sd!(ws.sd, st)   # sparse: no-op while stale/frozen
+        crit === :rel && _post_sd!(ws.sd, st, c, resync)   # sparse: no-op while stale/frozen
         δsite = _sweep_cached!(G, st, ws, avs, qr, stein, damp, rmode, robust_tol, ess_min > 0)
         _fold_sweep!(st, true, refresh_now)
         dμ = ws.dμ
@@ -1178,35 +1398,51 @@ damped Jacobi (parallel) updates — equivalent to `batch=n`, `stein=true`
 uses Stein/autodiff moments
 for rank-1 sites, `power=α` is fractional EP (target unchanged), `resync`
 is how often (in cycles) the state is resynced from `Q` (Woodbury drift).
-`robust` selects the robust integration mode for rank-1 sites
-(`robust=false`/`:off` = off, default):
+`robust` selects the robust integration mode (rank-1 and rank-2/3 sites;
+`robust=false`/`:off` = off, default):
 
-- `robust=true` (≡ `:trap`, legacy) re-computes the tilted moments with
-  `trap_rule(8,3201)` whenever `moment_disagreement` against `qr` exceeds
-  `robust_tol` — accurate but expensive (3201 nodes per flagged site);
-- `robust=:adaptive` uses a **free one-pass detector** on the GH nodes
-  themselves (`_gh_underresolved`: ESS, max node weight and log-range of the
-  integrand at the nodes already evaluated — no second quadrature) and, only
-  when it fires (under-resolved cavity), a **cheap fallback ladder**
-  (`_adaptive_fallback_1d`, src/moments.jl): adaptive `quadgk` of the vector
-  integrand `[1,η,η²]·exp(g−gmax)` over the cavity range, or — for
-  log-concave likelihood-dominated cavities (weak prior: the GH nodes at the
-  cavity mean miss the likelihood peak, pois_stability.md) — a 65-node
-  trapezoid grid centered on the tilted **mode**, and as a last resort the
-  quadratic (Taylor-at-cavity-mean) moments with precision clamped positive.
-  Cost scales with the actual integrand complexity (tens of `log_dens` evals,
-  not 3201), and `lz` is taken from the best available computation so
-  `log_ml(G)` / `G.status` stay honest. Near EP fixed points the detector
-  does not fire at all. Rank-2–3 sites are unaffected (use
-  `qr=smolyak_rule(level, d; base=:trap)` there).
+- `robust=true` (≡ `:trap`, legacy, rank-1 only) re-computes the tilted
+  moments with `trap_rule(8,3201)` whenever `moment_disagreement` against
+  `qr` exceeds `robust_tol` — accurate but expensive (3201 nodes per flagged
+  site);
+- `robust=:adaptive` uses a **free one-pass detector** on the quadrature
+  nodes themselves (`_gh_underresolved` rank 1 / `_gh_underresolved_d` rank
+  d: ESS, max node weight and log-range of the integrand at the nodes already
+  evaluated — no second quadrature) and, only when it fires (under-resolved
+  cavity), a **cheap fallback ladder** (`_adaptive_fallback_1d` rank 1,
+  src/moments.jl): adaptive `quadgk` of the vector integrand
+  `[1,η,η²]·exp(g−gmax)` over the cavity range, or — for log-concave
+  likelihood-dominated cavities (weak prior: the GH nodes at the cavity mean
+  miss the likelihood peak, pois_stability.md) — a 65-node trapezoid grid
+  centered on the tilted **mode**, and as a last resort the quadratic
+  (Taylor-at-cavity-mean) moments with precision clamped positive. Rank 2/3:
+  `_adaptive_fallback_d` — tilted mode by safeguarded Newton on `∇g`,
+  mode-centered refined tensor trapezoid (~41–81 nodes/dim), Smolyak
+  `base=:trap`, quadratic moments. Cost scales with the actual integrand
+  complexity (tens of `log_dens` evals, not 3201), and `lz` is taken from the
+  best available computation so `log_ml(G)` / `G.status` stay honest. Near EP
+  fixed points the detector does not fire at all.
+
+For **rank-2/3 sites** `robust=:adaptive` runs the rank-d detector
+  `_gh_underresolved_d` on the same tensor/Smolyak nodes already evaluated by
+  `_tilted_quad_diag` (free) and, when it fires, the rank-d ladder
+  [`_adaptive_fallback_d`](@ref): (a) tilted mode by safeguarded Newton on
+  `∇g` (ForwardDiff, dense `d×d`), (b) mode-centered tensor trapezoid grid
+  with width from the inverse Hessian (~41–81 nodes/dim with nested
+  refinement, NOT 401), (d) `smolyak_rule(level, d; base=:trap)` as an option,
+  (c) rank-d quadratic moments (`cavity_quadratic_moments`, PSD-clamped) as the
+  O(1) last resort. `lz` again comes from the best computation. This fixes
+  e.g. the kinked rank-2 gas factors `||η||^β` where GH30 diverges but
+  `trap_rule(8,401)` converges. `robust=true`/`:off` are unchanged for
+  rank-d (plain quadrature).
 
 `moments=:quadratic` selects the
 quadratic site moments (`cavity_quadratic_moments`, src/moments.jl):
-each rank-1 site update matches the Gaussian of the 2nd-order Taylor
+each site update matches the Gaussian of the 2nd-order Taylor
 expansion of the log-tilted density at the cavity mean (site precision
 `−α·∇²log fᵢ(m)`, quasi-Newton) instead of the exact tilted moments — exact
-on Gaussian targets, useful for debugging and as an initialisation (rank-1
-sites only; the cached-marginal mode is disabled in this mode). `crit`
+on Gaussian targets, any rank, useful for debugging and as an initialisation
+(the cached-marginal mode is disabled in this mode). `crit`
 selects the convergence criterion:
 `:rel` (default) = maxᵢ |Δμᵢ|/sqrt(Σᵢᵢ) (scale-free), `:strict` = max|Δμ| and max site-param change, `:max` = max|Δμ|,
 `:mean` = mean|Δμ| (the legacy `ep_glm` criterion, perf_gap.md §1),
@@ -1284,7 +1520,20 @@ Used by `fit!` to flag spurious fixed points: a *converged* fit whose `log_ml`
 exceeds the bound has garbage evidence (observed up to +1e37 with δ ≤ 1e-9 on
 weak-prior Poisson grids — eval/latte/README.md §Limitations 4).
 """
-log_ml_ub(M::EPModel) = all(s -> _is_pmf(s.lik), M.sites) ? 0.0 : Inf
+# per-site log-sup of the factor: 0 for pmf/indicator sites (m(y) ≤ 1 bound), a
+# finite value for tight-constraint sites (N(0; Cx, σ²) ≤ (2πσ²)^{-k/2}), Inf for
+# density-valued likelihoods (GLik, GaussLik, LaplaceLik, ...) — unchanged legacy
+# behavior for models without constraint sites
+_log_sup(l::Likelihood) = _is_pmf(l) ? 0.0 : Inf   # TightConstraintLik adds a finite sup in src/intrinsic.jl
+function log_ml_ub(M::EPModel)
+    s = 0.0
+    for site in M.sites
+        u = _log_sup(site.lik)
+        isinf(u) && return Inf
+        s += size(site.A, 1) * u
+    end
+    return s
+end
 
 # Classify the outcome of a fit! call from the residual δ and the evidence.
 # :diverged — non-finite residual; :maxcycles — δ ≥ tol; :spurious — δ < tol

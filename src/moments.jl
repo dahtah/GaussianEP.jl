@@ -42,11 +42,26 @@ end
 _tilted_quad(::Val{1}, lik, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule, stein::Bool, power::Float64) =
     _tilted_moments_1d(lik, y, m[1], S[1,1], qr, stein, power)
 function _tilted_quad(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule, stein::Bool, power::Float64) where {d}
+    t = _tilted_quad_diag(Val(d), lik, y, m, S, qr, stein, power)
+    (z=t.z, lz=t.lz, μ=t.μ, Σ=t.Σ)
+end
+
+# rank-d quadrature WITH one-pass under-resolution diagnostics: returns
+# (z, lz, μ, Σ, ess, amax, reff, grange). The statistics are computed from the
+# SAME node values the moment loop already evaluates — ess = 1/Σuₙ²,
+# amax = maxₙ uₙ, reff = log-range of the integrand over weight-carrying
+# nodes (uₙ > 1e-8), grange = log-range over ALL nodes, with uₙ = exp(lwₙ−lz)
+# the unsigned node weights — so the detector costs no extra log_dens evals
+# and no extra arrays (the four diagnostics are plain Float64s in the returned
+# tuple, cf. the rank-1 `_tm1_scalar_d` / `*_diag` pattern). Used by
+# robust=:adaptive on rank-2/3 sites (see `_gh_underresolved_d`).
+function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule, stein::Bool, power::Float64) where {d}
     d <= 3 || throw(ArgumentError("tensor quadrature supports rank ≤ 3, got rank $d; provide an analytic moment rule for this likelihood"))
     if !all(isfinite, S) || !all(isfinite, m)
         # state drifted to NaN (aggressive updates on non-log-concave targets):
         # signal degenerate quadrature — site_update turns lz=-Inf into a no-op
-        return (z=0.0, lz=-Inf, μ=copy(m), Σ=Symmetric(Matrix{Float64}(I, d, d)))
+        return (z=0.0, lz=-Inf, μ=copy(m), Σ=Symmetric(Matrix{Float64}(I, d, d)),
+                ess=0.0, amax=1.0, reff=Inf, grange=Inf)
     end
     # clamp the cavity covariance to the PD cone if needed (a drifted state can
     # hand us a non-PD S; better an approximate cavity than a crash)
@@ -60,6 +75,7 @@ function _tilted_quad(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr
     # qr.grid !== nothing (smolyak_rule(level, d)): explicit d×npts sparse
     # grid with signed weights — handled with a signed log-sum-exp below.
     sgn = qr.grid === nothing ? nothing : sign.(qr.w)
+    gmax = -Inf; gmin = Inf
     if qr.grid === nothing
         k = length(qr.x)
         npts = k^d
@@ -69,7 +85,10 @@ function _tilted_quad(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr
             z = [qr.x[I[j]] for j in 1:d]
             η = m + L*z
             ηs[n] = η
-            lw[n] = power*log_dens(lik, η, y) + sum(log(qr.w[I[j]]) for j in 1:d)
+            v = power*log_dens(lik, η, y) + sum(log(qr.w[I[j]]) for j in 1:d)
+            lw[n] = v
+            v > gmax && (gmax = v)
+            v < gmin && (gmin = v)
         end
         lz = logsumexp(lw)
     else
@@ -81,7 +100,10 @@ function _tilted_quad(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr
         for n in 1:npts
             η = m + L*view(Z, :, n)
             ηs[n] = η
-            lw[n] = power*log_dens(lik, η, y) + qr.logw[n]   # logw = log|w|
+            v = power*log_dens(lik, η, y) + qr.logw[n]   # logw = log|w|
+            lw[n] = v
+            v > gmax && (gmax = v)
+            v < gmin && (gmin = v)
         end
         # signed log-sum-exp: lz = log(Σ sgn(wₙ) exp(lwₙ)); if the signed
         # quadrature sum is non-positive (possible with Smolyak's negative
@@ -93,18 +115,31 @@ function _tilted_quad(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr
         end
         lz = s > 0.0 ? lse + log(s) : -Inf
     end
+    grange = gmax - gmin
     if !isfinite(lz)
         # all nodes have zero weight (e.g. cavity entirely inside a hard core),
         # or the signed sparse-grid sum cancelled: no information — fall back
         # to the cavity moments
-        return (z=0.0, lz=-Inf, μ=copy(m), Σ=Symmetric(S))
+        return (z=0.0, lz=-Inf, μ=copy(m), Σ=Symmetric(S),
+                ess=0.0, amax=1.0, reff=Inf, grange=grange)
     end
+    # one-pass statistics on the unsigned node weights uₙ = exp(lwₙ − lz)
+    sa = 0.0; umax = 0.0; geffmin = Inf
+    @inbounds for n in 1:npts
+        u = exp(lw[n] - lz)
+        u > umax && (umax = u)
+        sa += u*u
+        u > 1e-8 && lw[n] < geffmin && (geffmin = lw[n])
+    end
+    ess = 1/sa
+    reff = gmax - geffmin
     a = sgn === nothing ? exp.(lw .- lz) : sgn .* exp.(lw .- lz)
     if maximum(a) >= 1 - 1e-12
         # degenerate quadrature: a single node carries all the weight — no
         # information; return the cavity moments (=> dQ = dr = 0) instead of a
         # near-zero tilted covariance (pois_stability.md §5a)
-        return (z=exp(lz), lz=lz, μ=copy(m), Σ=Symmetric(S))
+        return (z=exp(lz), lz=lz, μ=copy(m), Σ=Symmetric(S),
+                ess=ess, amax=umax, reff=reff, grange=grange)
     end
     μ = zeros(d)
     for n in 1:length(ηs)
@@ -115,7 +150,7 @@ function _tilted_quad(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr
         δ = ηs[n] .- μ
         Σ .+= a[n] * (δ * δ')
     end
-    (z=exp(lz), lz=lz, μ=μ, Σ=Symmetric(Σ))
+    (z=exp(lz), lz=lz, μ=μ, Σ=Symmetric(Σ), ess=ess, amax=umax, reff=reff, grange=grange)
 end
 
 # rank-1 quadrature, direct moments or via Stein's lemma.
@@ -527,6 +562,38 @@ _gh_underresolved(ess::Real, amax::Real, reff::Real, grange::Real, k::Int) =
     (ess < max(2.0, 0.1*k)) || (amax >= 0.45) || (reff > 25.0) ||
     (grange > 150.0*max(1.0, k/20.0))
 
+"""
+    _gh_underresolved_d(ess, amax, reff, grange, k1, npts, d)
+
+Rank-`d` generalization of the one-pass under-resolution detector
+([`_gh_underresolved`](@ref)), from the same four statistics computed on the
+nodes already evaluated by `_tilted_quad_diag` (tensor or Smolyak grid):
+`ess` = ESS of the unsigned log-space node weights, `amax` = largest node
+weight, `reff` = log-range over weight-carrying nodes, `grange` = log-range
+over all nodes. `npts` is the total node count and `k1` the per-dimension
+node count (`length(qr.x)` for a tensor rule, `length(qr.w)` for a Smolyak
+grid); for `d == 1` this reduces to `_gh_underresolved` (`k1 = npts = k`).
+
+For `d ≥ 2` the ESS threshold scales with the per-dimension count `k1`, not
+`npts`: a healthy d-dimensional tensor grid spreads its ESS over `k1^d` nodes
+(a much smaller fraction of `npts` than in 1-D), so `0.1·npts` would fire
+everywhere. `amax` and `reff` are dimension-free and keep the rank-1
+thresholds. The `grange` rule only counts total underflow in `d ≥ 2`
+(`grange > 1e10`): exp-link factors (Poisson) give large but finite
+log-ranges at the outer GH nodes of a perfectly healthy wide rank-d cavity
+(~e^{8s}), so only astronomical ranges (a node at −Inf, a missed peak)
+signal under-resolution there. Thresholds calibrated on real rank-2 runs
+(eval/probe_detector_rankd.jl): the β=2 log-gas cavities where GH30 fails
+(ess = 1, amax = 1, grange up to 1e9) and wide-cavity rank-2 Poisson
+(amax = 1, grange = Inf) all fire, while converged gas (β ∈ {0.5, 1},
+quadratic-H) and converged rank-2 Poisson fixed points (ess ≥ 5.4,
+amax ≤ 0.43, grange ≤ 2e6) never do.
+"""
+function _gh_underresolved_d(ess::Real, amax::Real, reff::Real, grange::Real, k1::Int, npts::Int, d::Int)
+    d == 1 && return _gh_underresolved(ess, amax, reff, grange, k1)
+    (ess < max(2.0, 0.1*k1)) || (amax >= 0.45) || (reff > 25.0) || (grange > 1e10)
+end
+
 # log of the tilted integrand incl. the cavity normaliser:
 #   g(η) = α·log_dens(lik, η, y) − (η−m)²/(2s2) − ½log(2π s2)
 _tilted_g(lik::Likelihood, y, m::Real, s2::Real, power::Float64, η::Real) =
@@ -653,6 +720,273 @@ function _adaptive_fallback_1d(lik::Likelihood, y, m::Real, s2::Real, power::Flo
 end
 
 # ===========================================================================
+# Rank-d (d = 2, 3) adaptive fallback ladder, entered only when
+# _gh_underresolved_d fires on the rank-d quadrature nodes. Same principle as
+# the rank-1 ladder: O(tens-to-hundreds of log_dens evals), not a 401^d tensor
+# trapezoid. Rungs:
+#   (a) tilted mode η* by safeguarded Newton on ∇g(η) = α·∇log_dens(lik,η,y) −
+#       S⁻¹(η−m) (ForwardDiff gradient/Hessian; d ≤ 3 so dense linear algebra
+#       is fine), modified-Newton step (Hessian shifted to be negative
+#       definite) + backtracking line search on g, clamped to the cavity box
+#       m ± L·sqrt(diag S);
+#   (b) mode-centered TENSOR TRAPEZOID grid around η*, per-dim half-width
+#       L·w_j with w = sqrt(diag((−g''(η*))⁻¹)) from the Hessian at the mode
+#       (capped at 10·sqrt(S_jj)), nested refinement N → ~2N per dim
+#       (41→81 for d=2, 11→21 for d=3) until the (lz, μ, Σ) triple
+#       stabilises — NOT 401 per dim: the trapezoid rule is spectrally
+#       accurate for the Gaussian×smooth factors that reach this rung, so a
+#       few dozen nodes per dim over ±L·w suffice; a cavity-centered grid is
+#       computed as well (log-convex factors like ||η||^β make the tilted
+#       density wider than the local Hessian) and the better of the two is
+#       kept (converged grids: largest lz; else the mode grid);
+#   (d) Smolyak sparse grid with trapezoid base rules,
+#       smolyak_rule(level, d; base=:trap), as an option for d = 2–3;
+#   (c) last resort: rank-d quadratic (2nd-order Taylor at the cavity MEAN)
+#       moments via cavity_quadratic_moments, Q = −g''(m) PSD-clamped,
+#       μ = m + Q⁻¹g'(m) — O(1), never poisons Q.
+# Each rung returns its own lz, so lz comes from the best computation and
+# log_ml / G.status stay honest.
+# ===========================================================================
+
+# log of the rank-d tilted integrand incl. the cavity normaliser:
+#   g(η) = α·log_dens(lik, η, y) − ½(η−m)'S⁻¹(η−m) − ½(d·log 2π + logdet S)
+# (Si = S⁻¹ and ldS = logdet S precomputed by the caller). The quadratic form
+# is unrolled by hand — no temporaries, this runs once per grid node.
+function _tilted_g_d(lik::Likelihood, y, m::AbstractVector, Si::AbstractMatrix, ldS::Real, power::Float64, η::AbstractVector)
+    d = length(m)
+    q = 0.0
+    @inbounds for j in 1:d, k in 1:d
+        q += (η[j] - m[j]) * Si[j, k] * (η[k] - m[k])
+    end
+    power*log_dens(lik, η, y) - 0.5*q - 0.5*(d*log(2π) + ldS)
+end
+
+# (a) tilted mode η* and per-dim widths w = sqrt(diag((−g''(η*))⁻¹)) by
+# safeguarded Newton on ∇g over the cavity box [m−L·s, m+L·s]
+# (s = sqrt(diag S)). Returns (η*, w, g''(η*)) or nothing (no interior mode /
+# non-differentiable log_dens / no convergence).
+function _tilted_mode_d(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix, power::Float64; kwargs...)
+    try
+        return _tilted_mode_d_impl(lik, y, m, S, power; kwargs...)
+    catch
+        return nothing    # any failure (singular cavity, NaN autodiff): no mode
+    end
+end
+function _tilted_mode_d_impl(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix, power::Float64;
+                        L::Real=8.0, tol::Float64=1e-8, maxit::Int=60)
+    d = length(m)
+    mv = Vector{Float64}(m)                 # concrete: the closures must not box
+    Sm = Symmetric(Matrix{Float64}(S))
+    Si = inv(Sm)
+    ldS = logdet(Sm)
+    gfun(η) = _tilted_g_d(lik, y, mv, Si, ldS, power, η)
+    gradf(η) = power*ForwardDiff.gradient(ξ -> log_dens(lik, ξ, y), η) - Si*(η .- mv)
+    hessf(η) = Symmetric(power*ForwardDiff.hessian(ξ -> log_dens(lik, ξ, y), η) - Si)
+    s = sqrt.(diag(Sm))
+    lo = mv .- L.*s
+    hi = mv .+ L.*s
+    η = clamp.(mv, lo, hi)
+    gη = gfun(η)
+    isfinite(gη) || return nothing
+    for _ in 1:maxit
+        gr = gradf(η)
+        (any(isnan, gr) || !all(isfinite, gr)) && return nothing
+        norm(gr, Inf) < tol && break
+        F = eigen(hessf(η))
+        λ = F.values
+        any(!isfinite, λ) && return nothing
+        # modified Newton: shift the Hessian to be negative definite; the step
+        # is applied in the eigenbasis (no factorization — robust to an
+        # (almost) singular Hessian, e.g. at a hole edge)
+        shift = λ[end] > -1e-10 ? λ[end] + 1e-8 : 0.0
+        dinv = clamp.(1 ./ (λ .- shift), -1e12, -1e-12)   # H̃ ND: all λ−shift < 0
+        Δ = -(F.vectors * Diagonal(dinv) * (F.vectors' * gr))   # ascent step: −H̃ PD
+        t = 1.0
+        moved = false
+        for _ in 1:40               # backtracking line search on g
+            ηn = clamp.(η .+ t.*Δ, lo, hi)
+            gn = gfun(ηn)
+            if isfinite(gn) && gn >= gη - 1e-10*max(1.0, abs(gη))
+                η = ηn; gη = gn; moved = true
+                break
+            end
+            t *= 0.5
+        end
+        moved || break
+    end
+    gr = gradf(η)
+    (any(isnan, gr) || !all(isfinite, gr)) && return nothing
+    norm(gr, Inf) < max(tol, 1e-6) || return nothing   # no reliable mode
+    H = hessf(η)
+    w = try
+        sqrt.(diag(inv(Symmetric(-H))))         # sqrt(diag((−H)⁻¹)), −H PD at an interior max
+    catch
+        s                                       # fall back to the cavity scales
+    end
+    w = clamp.(w, 1e-10 .* s, 10.0 .* s)        # sane grid box
+    (η, w, H)
+end
+
+# (b) tensor trapezoid grid of N nodes per dim over the box
+# center ± L·w (log-space weights incl. the cavity normaliser, trapezoid
+# endpoint halving per dim). Returns (lz, μ, Σ) or nothing when the grid
+# did not resolve the tilted density (single dominant node / non-PD Σ).
+function _trap_moments_mode_d(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix, power::Float64,
+                              center::AbstractVector, w::AbstractVector; L::Real=10.0, N::Int=41)
+    d = length(m)
+    mv = Vector{Float64}(m); cv = Vector{Float64}(center); wv = Vector{Float64}(w)  # concrete: the per-node closure must not box
+    Sm = Symmetric(Matrix{Float64}(S))
+    Si = inv(Sm); ldS = logdet(Sm)
+    gfun(η) = _tilted_g_d(lik, y, mv, Si, ldS, power, η)
+    ax = [range(cv[j] - L*wv[j], cv[j] + L*wv[j], N) for j in 1:d]
+    logh = sum(log(step(a)) for a in ax)
+    npts = N^d
+    lw = Vector{Float64}(undef, npts)
+    ηb = Vector{Float64}(undef, d)     # reused node buffer — no per-node alloc
+    n = 0
+    for I in CartesianIndices(ntuple(_ -> 1:N, d))
+        n += 1
+        @inbounds for j in 1:d
+            ηb[j] = ax[j][I[j]]
+        end
+        v = gfun(ηb) + logh
+        for j in 1:d                       # trapezoid endpoint halving per dim
+            (I[j] == 1 || I[j] == N) && (v -= log(2))
+        end
+        lw[n] = v
+    end
+    lz = logsumexp(lw)
+    isfinite(lz) || return nothing
+    a = exp.(lw .- lz)
+    amax = maximum(a)
+    amax >= 1 - 1e-12 && return nothing   # grid did not resolve the density
+    LI = LinearIndices(ntuple(_ -> 1:N, d))
+    μ = zeros(d)
+    @inbounds for I in CartesianIndices(ntuple(_ -> 1:N, d))
+        an = a[LI[I]]
+        for j in 1:d
+            μ[j] += an * ax[j][I[j]]
+        end
+    end
+    Σ = zeros(d, d)
+    @inbounds for I in CartesianIndices(ntuple(_ -> 1:N, d))
+        an = a[LI[I]]
+        for j in 1:d, k in 1:d
+            Σ[j, k] += an * (ax[j][I[j]] - μ[j]) * (ax[k][I[k]] - μ[k])
+        end
+    end
+    Σs = Symmetric(Σ)
+    (all(isfinite, μ) && all(isfinite, Σ) && isposdef(Σs)) || return nothing
+    (lz, μ, Σs)
+end
+
+# nested refinement of the grid over the box center ± L·w: N → 2N−1 per dim
+# until the (lz, μ, Σ) triple stabilises (relative tol). Returns
+# (result, converged, lastdiff): the finest triple computed (the best
+# available), whether the last refinement step met tol (a converged grid
+# resolves the integrand — an aliased coarse grid shows a large lastdiff), and
+# the last relative difference. `nothing` if the coarsest grid already fails.
+function _trap_moments_mode_d_refine(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix, power::Float64,
+                                     center::AbstractVector, w::AbstractVector;
+                                     L::Real=10.0, Ns=(41, 81), tol::Float64=1e-9)
+    prev = nothing
+    lastdiff = Inf
+    for N in Ns
+        r = try
+            _trap_moments_mode_d(lik, y, m, S, power, center, w; L=L, N=Int(N))
+        catch
+            nothing
+        end
+        r === nothing && continue    # too coarse to resolve the peak: try finer
+        if prev !== nothing
+            sc = 1.0 + max(abs(prev[1]), maximum(abs, prev[2]), maximum(abs, Matrix(prev[3])))
+            lastdiff = max(abs(r[1] - prev[1]), maximum(abs.(r[2] .- prev[2])), maximum(abs.(Matrix(r[3]) .- Matrix(prev[3])))) / sc
+            lastdiff < tol && return (r, true, lastdiff)
+        end
+        prev = r
+    end
+    return (prev, false, lastdiff)
+end
+
+# pick among candidate trap grids (each (result, converged, lastdiff, ismode)):
+# among the CONVERGED ones the largest lz (positive integrand: lz ranks the
+# captured mass); if none converged, prefer the mode-centered grid (built to
+# resolve the tilted peak — a coarse cavity grid can ALIAS a narrow peak and
+# overestimate lz), else the cavity grid. Returns the (lz, μ, Σ) triple or
+# nothing.
+function _pick_trap_grid(cands)
+    valid = [c for c in cands if c[1] !== nothing]
+    isempty(valid) && return nothing
+    conv = [c for c in valid if c[2]]
+    if !isempty(conv)
+        best = conv[1]
+        for c in conv
+            c[1][1] > best[1][1] && (best = c)
+        end
+        return best[1]
+    end
+    for c in valid                       # nothing converged: prefer the mode grid
+        c[4] && return c[1]
+    end
+    return valid[1][1]
+end
+
+# The rank-d fallback ladder, entered only when _gh_underresolved_d fires.
+# Returns (lz, μ, Σ) with lz from the best available computation (log_ml
+# honesty). Rungs: (b) mode-centered tensor trapezoid (refined), then a
+# cavity-centered trapezoid if the mode search failed, (d) Smolyak
+# base=:trap grid, (c) quadratic moments at the cavity mean.
+function _adaptive_fallback_d(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix, power::Float64;
+                              L::Real=10.0, smolyak_level::Int=5)
+    d = length(m)
+    mv = Vector{Float64}(m)
+    Sm = Symmetric(Matrix{Float64}(S))
+    s = sqrt.(diag(Sm))
+    Ns = d == 3 ? (11, 21) : (41, 81)
+    # (a)+(b): tilted mode + mode-centered refined tensor trapezoid. The
+    # mode-centered box resolves a narrow tilted peak inside a wide cavity,
+    # but a log-CONVEX factor (||η||^β) can make the tilted density wider than
+    # the local Hessian suggests — so also compute a cavity-centered grid.
+    # Selection (_pick_trap_grid): among the grids whose nested refinement
+    # CONVERGED keep the one with the largest lz; if none converged, prefer
+    # the mode-centered grid (a coarse cavity grid can ALIAS a narrow peak and
+    # overestimate lz).
+    rmode = nothing
+    mode = _tilted_mode_d(lik, y, mv, S, power; L=L)
+    if mode !== nothing
+        ηs, w, _ = mode
+        rmode = try
+            _trap_moments_mode_d_refine(lik, y, mv, S, power, ηs, w; L=L, Ns=Ns)
+        catch
+            (nothing, false, Inf)
+        end
+    end
+    rcav = try
+        _trap_moments_mode_d_refine(lik, y, mv, S, power, mv, s; L=L, Ns=Ns)
+    catch
+        (nothing, false, Inf)
+    end
+    cands = Tuple[]
+    rmode !== nothing && push!(cands, (rmode[1], rmode[2], rmode[3], true))
+    rcav !== nothing && push!(cands, (rcav[1], rcav[2], rcav[3], false))
+    if !isempty(cands)
+        r = _pick_trap_grid(cands)
+        r !== nothing && return r
+    end
+    # (d): Smolyak sparse grid with trapezoid base rules (option for d = 2–3)
+    if 2 <= d <= 3
+        qs = smolyak_rule(smolyak_level, d; base=:trap, L=L)
+        t = _tilted_quad_diag(Val(d), lik, y, mv, S, qs, false, power)
+        if isfinite(t.lz) && all(isfinite, t.μ) && isposdef(Symmetric(Matrix{Float64}(t.Σ)))
+            return (t.lz, Vector{Float64}(t.μ), Symmetric(Matrix{Float64}(t.Σ)))
+        end
+    end
+    # (c): last resort — rank-d quadratic moments at the cavity mean
+    tm = cavity_quadratic_moments(lik, y, mv, S; power=power)
+    (tm.lz, Vector{Float64}(tm.μ), Symmetric(Matrix{Float64}(tm.Σ)))
+end
+
+# ===========================================================================
 # Quadratic site moments: moments of the 2nd-order TAYLOR expansion of the
 # log-tilted density AT THE CAVITY MEAN m (status.md TODO). For a rank-1
 # cavity N(m, s2), with the log tilted density up to the Gaussian normaliser
@@ -703,25 +1037,59 @@ end
     cavity_quadratic_moments(lik, y, m::AbstractVector, S::AbstractMatrix; power=1.0)
 
 "Quadratic" site moments: moments of the 2nd-order Taylor expansion of the
-log-tilted density `g(η) = α·log_dens(lik, η, y) − (η−m)²/(2s2)` **at the
-cavity mean** `m` (not at its mode), for a rank-1 cavity `N(m, s2)`: returns
-the same `(z, lz, μ, Σ)` tuple shape as [`tilted_moments`](@ref), with
-precision `Q = −g''(m) = 1/s2 − α·d²log_dens(lik, m, y)` (clamped positive),
+log-tilted density `g(η) = α·log_dens(lik, η, y) − ½(η−m)'S⁻¹(η−m)` **at the
+cavity mean** `m` (not at its mode). Rank-1 cavity `N(m, s2)`: returns the
+same `(z, lz, μ, Σ)` tuple shape as [`tilted_moments`](@ref), with precision
+`Q = −g''(m) = 1/s2 − α·d²log_dens(lik, m, y)` (clamped positive),
 `μ = m + g'(m)/Q`, `Σ = 1/Q`, and `lz = g(m) + ½ g'(m)²/Q − ½ log(Q·s2)` (the
-Gaussian integral of the Taylor polynomial). Since the cavity Hessian
-cancels in the inclusion–deletion, the site natural parameters reduce to the
-quasi-Newton update `Qi = −α·d²log_dens(lik, m, y)` and
-`ri = α·dlog_dens(lik, m, y) − α·m·d²log_dens(lik, m, y)` — only the gradient
-and Hessian of the site log-likelihood at the cavity mean. `power=α` gives
-the expansion of `f^α` (fractional EP). Exact on Gaussian targets (`GLik`,
-`GaussLik` with a scalar observation: err ~1e-15). Selected inside the EP
-loop with `ep(...; moments=:quadratic)` / `fit!(...; moments=:quadratic)`.
+Gaussian integral of the Taylor polynomial). Rank-d cavity `N(m, S)`:
+`Q = −g''(m) = S⁻¹ − α·∇²log_dens(lik, m, y)` (eigenvalue-clamped to the PD
+cone), `μ = m + Q⁻¹g'(m)`, `Σ = Q⁻¹`,
+`lz = α·log_dens(lik, m, y) + ½ g'(m)'Q⁻¹g'(m) − ½(logdet Q + logdet S)`.
+Since the cavity Hessian cancels in the inclusion–deletion, the site natural
+parameters reduce to the quasi-Newton update
+`Qi = −α·∇²log_dens(lik, m, y)` and
+`ri = α·∇log_dens(lik, m, y) − α·(∇²log_dens(lik, m, y)) m` — only the
+gradient and Hessian of the site log-likelihood at the cavity mean.
+`power=α` gives the expansion of `f^α` (fractional EP). Exact on Gaussian
+targets (`GLik`, `GaussLik`: err ~1e-15, any rank). Selected inside the EP
+loop with `ep(...; moments=:quadratic)` / `fit!(...; moments=:quadratic)`,
+and used as the O(1) last-resort rung of the rank-d robust=:adaptive ladder.
 """
 function cavity_quadratic_moments(lik::Likelihood, y, m::Real, s2::Real; power::Float64=1.0)::NamedTuple{(:z, :lz, :μ, :Σ), Tuple{Float64, Float64, Vector{Float64}, Matrix{Float64}}}
     lz, μ, σ2 = _quadratic_moments_scalar(lik, y, m, s2, power)
     (z=exp(lz), lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1))
 end
+
+# rank-d (any d, dense d×d algebra) quadratic moments: with the log tilted
+# density g(η) = α·log_dens(lik, η, y) − ½(η−m)'S⁻¹(η−m), Taylor-expand at the
+# cavity mean m: precision Q = −g''(m) = S⁻¹ − α·∇²log_dens(lik, m, y)
+# (eigenvalue-clamped to the PD cone), μ = m + Q⁻¹g'(m) with g'(m) =
+# α·∇log_dens(lik, m, y), Σ = Q⁻¹, and lz = α·log_dens(lik, m, y) +
+# ½ g'(m)'Q⁻¹g'(m) − ½(logdet Q + logdet S) (the Gaussian integral of the
+# Taylor polynomial; rank-1 special case reduces to the scalar formula).
+# Used as the O(1) last-resort rung of the rank-d adaptive ladder and selected
+# in the EP loop with `ep(...; moments=:quadratic)`.
 function cavity_quadratic_moments(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix; power::Float64=1.0)
-    length(m) == 1 || throw(ArgumentError("cavity_quadratic_moments supports rank-1 cavities only, got rank $(length(m))"))
-    cavity_quadratic_moments(lik, y, m[1], S[1, 1]; power=power)
+    length(m) == 1 && return cavity_quadratic_moments(lik, y, m[1], S[1, 1]; power=power)
+    Sm = Symmetric(Matrix{Float64}(S))
+    mv = Vector{Float64}(m)
+    try
+        ℓ1 = ForwardDiff.gradient(ξ -> log_dens(lik, ξ, y), mv)
+        ℓ2 = ForwardDiff.hessian(ξ -> log_dens(lik, ξ, y), mv)
+        g1 = power .* Vector{Float64}(ℓ1)                      # g'(m) (cavity gradient vanishes at m)
+        Q = Symmetric(inv(Sm) .- power .* Matrix{Float64}(ℓ2))  # −g''(m)
+        F = eigen(Q)
+        vc = clamp.(F.values, 1e-12, Inf)                      # PSD-clamp to the PD cone
+        Qc = Symmetric(F.vectors * Diagonal(vc) * F.vectors')
+        Qinv = Symmetric(F.vectors * Diagonal(1 ./ vc) * F.vectors')
+        μ = mv .+ Qinv * g1
+        gv = power*log_dens(lik, mv, y)                        # g(m) without the cavity normaliser
+        lz = isfinite(gv) ? gv + 0.5*dot(g1, Qinv*g1) - 0.5*(logdet(Qc) + logdet(Sm)) : -Inf
+        (z=exp(lz), lz=lz, μ=Vector{Float64}(μ), Σ=Qinv)
+    catch
+        # non-differentiable log_dens (hard constraints): no quadratic
+        # information — cavity moments (the site update becomes a no-op)
+        (z=0.0, lz=-Inf, μ=copy(mv), Σ=Sm)
+    end
 end

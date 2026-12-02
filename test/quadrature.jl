@@ -86,10 +86,10 @@ end
 @testset "moment_disagreement diagnostic" begin
     qr = QuadRule(20)
     # kinked factor: GH and trapezoid disagree noticeably
-    d_kink = moment_disagreement(LaplaceLik(3.0), 0.0, 0.2, 1.5, qr)
+    d_kink = GaussianEP.moment_disagreement(LaplaceLik(3.0), 0.0, 0.2, 1.5, qr)
     @test d_kink > 1e-4
     # Gaussian factor: both rules are (near-)exact, disagreement ~ 0
-    d_gauss = moment_disagreement(GaussianEP.GLik(), 1.0, 0.2, 1.5, qr)
+    d_gauss = GaussianEP.moment_disagreement(GaussianEP.GLik(), 1.0, 0.2, 1.5, qr)
     @test d_gauss < 1e-5                # small vs the kinked case above
 end
 
@@ -98,14 +98,14 @@ end
     y = 0.0
     m, s2 = 0.2, 1.5
     ref = qref_moments(η -> GaussianEP.log_dens(lik, η, y), m, s2)
-    tm = adaptive_trap_moments_1d(lik, y, m, s2)
+    tm = GaussianEP.adaptive_trap_moments_1d(lik, y, m, s2)
     # kink limits accuracy to O(h²); refinement to Nmax gives ~1e-6
     @test abs(tm.lz - log(ref.z)) < 1e-5
     @test abs(tm.μ[1] - ref.μ) < 1e-5
     @test abs(tm.Σ[1,1] - ref.σ2) < 1e-5
     # smooth factor: converges immediately and matches the analytic GLik rule
     g = GaussianEP.GLik()
-    tm2 = adaptive_trap_moments_1d(g, 1.0, m, s2)
+    tm2 = GaussianEP.adaptive_trap_moments_1d(g, 1.0, m, s2)
     an = GaussianEP.tilted_moments(g, 1.0, [m], [s2;;], QuadRule(20))
     @test abs(tm2.lz - an.lz) < 1e-10
     @test abs(tm2.μ[1] - an.μ[1]) < 1e-10

@@ -35,12 +35,19 @@
 # O(nnz(L) on the etree path of supp(a)), 0.002–0.03 ms with sparse site rows
 # vs 0.2–5 ms per numeric refactor — so sequential EP no longer refactorizes
 # per site; Q is updated in parallel and an exact refactor from Q runs every
-# `resync` cycles (drift control). Inside frozen (Jacobi/cache) sweeps the
-# factor is NOT updowned (cavities must see the sweep-start factor): updates
-# accumulate into Q and the factor is refactored (numeric-only) at thaw. PD
-# pre-check K = 1 + s·δq > 0 before accepting a negative-δq update, plus an
+# `resync` cycles (drift control). Rank-d site applies (sparse A) use a
+# rank-d low-rank update of the factor — d sequential rank-1 updowns via the
+# eigendecomposition of the d×d δQ (`_updown_rankd!`) — with μ/logdetQ
+# refreshed from the updowned factor (one solve), falling back to a full
+# refactor from Q whenever an updown fails or the sweep is frozen. Inside
+# frozen (Jacobi/cache) sweeps the factor is NOT updowned (cavities must see
+# the sweep-start factor): updates accumulate into Q and the factor is
+# refactored (numeric-only) at thaw. PD pre-check K = 1 + s·δq > 0 before
+# accepting a negative-δq update (rank-d: isposdef(I + SAA·δQ)), plus an
 # `issuccess` check after every updown (a failed CHOLMOD downdate corrupts the
-# factor silently → mark stale, refactor with shift on next read). No new
+# factor silently → mark stale, refactor with shift on next read). Per-site
+# Σa solves go through reusable per-thread CHOLMOD dense workspaces
+# (`_solve_a_into!`, #7a) instead of ldiv!'s per-call Y/E allocation. No new
 # dependency: CHOLMOD is in the SparseArrays stdlib on Julia 1.13.
 #
 # The state also carries `τ`, the scale of the base measure: the model's Q0 is
@@ -96,7 +103,19 @@ EPState(Q0::Diagonal, r0::AbstractVector; backend::Symbol=:auto) =
 function DenseState(Q0::AbstractMatrix, r0::AbstractVector)
     Q = Matrix{Float64}(Q0)
     r = Vector{Float64}(r0)
-    C = cholesky(Symmetric(Q))
+    C = try
+        cholesky(Symmetric(Q))
+    catch e
+        e isa PosDefException || rethrow()
+        # PSD-singular base (intrinsic GMRF, src/intrinsic.jl): the site-init
+        # phase runs against a pseudo-inverse placeholder (null eigenvalues
+        # clamped to a floor); the exact Σ/logdetQ are restored by the sync!
+        # once the constraint site has been applied (EPApprox constructor)
+        F = eigen(Symmetric(Q))
+        floor = max(maximum(F.values), 1.0) * 1e-12
+        Σp = Matrix(Symmetric(F.vectors * Diagonal(1 ./ clamp.(F.values, floor, Inf)) * F.vectors'))
+        return DenseState{Float64}(Q, Σp, Σp * r, r, sum(log, clamp.(F.values, floor, Inf)), 1.0)
+    end
     Σ = inv(Symmetric(Q))
     μ = Σ * r
     logdetQ = 2 * sum(log, diag(C.L))   # full logdet of Q
@@ -481,7 +500,16 @@ end
 function CholeskyState(Q0::AbstractMatrix, r0::AbstractVector)
     Q = Matrix{Float64}(Q0)
     r = Vector{Float64}(r0)
-    C = cholesky(Symmetric(Q))
+    C = try
+        cholesky(Symmetric(Q))
+    catch e
+        e isa PosDefException || rethrow()
+        # PSD-singular base (intrinsic GMRF, src/intrinsic.jl): factor Q + εI as
+        # an init-phase placeholder (the constraint site applied during the init
+        # pins the null direction; the O(ε) offset is negligible at ε = 1e-10·scale)
+        ε = 1e-10 * max(1.0, sum(abs, diag(Q)) / max(size(Q, 1), 1))
+        cholesky(Symmetric(Q + ε*I))
+    end
     μ = C \ r
     logdetQ = 2 * sum(log, diag(C.factors))
     CholeskyState{Float64}(C, r, μ, logdetQ, 1.0)
@@ -507,26 +535,36 @@ dim(st::CholeskyState) = length(st.r)
 Σa(st::CholeskyState, a::AbstractVector) = st.C \ a    # Q⁻¹a, two triangular solves
 drift(st::CholeskyState) = 0.0                          # factor is exact by construction
 
-# posterior std devs sqrt(diag Σ) into buf via the O(p²) recurrence for the
-# diagonal of the inverse from the Cholesky factor L (Q = L L'):
-#   d_i = (1 + Σ_{k>i} L_ki² d_k) / L_ii² ,  d = diag(Q⁻¹), bottom-up.
-# buf holds d during the sweep and is square-rooted in place at the end.
+# posterior std devs sqrt(diag Σ) into buf from the Cholesky factor L (Q = L L'):
+#   diag(Q⁻¹) = column squared norms of L⁻¹  (d_i = Σ_k (L⁻¹)_{ki}²),
+# computed by one triangular solve L X = I (X = L⁻¹, lower triangular, O(p³/3)
+# — same order as the refactorization at sync points, where this is called).
+# NB: the old O(p²) recurrence d_i = (1 + Σ_{k>i} L_ki² d_k)/L_ii² is NOT an
+# identity for diag((LL')⁻¹) — it is wrong even at cond(Q) = 3 (verified against
+# inv: 3×3 example L = [1 0 0; 1 1 0; 1 1 1] gives d₁ = 4 vs true 2).
 function _post_sd!(buf::AbstractVector, st::CholeskyState)
     L = st.C.L          # proper lower-triangular view (factors stores only one triangle)
     p = size(L, 1)
-    @inbounds for i in p:-1:1
-        acc = 1.0
-        lii = L[i, i]
-        for k in (i+1):p
-            lki = L[k, i]
-            acc += lki * lki * buf[k]
-        end
-        buf[i] = max(acc / (lii * lii), 1e-12)   # clamp: keep δ_rel finite/large if factor broke
-    end
+    X = Matrix(L) \ Matrix{Float64}(I, p, p)     # L⁻¹
     @inbounds for i in 1:p
-        buf[i] = sqrt(buf[i])
+        acc = 0.0
+        for k in i:p
+            x = X[k, i]
+            acc += x * x
+        end
+        buf[i] = sqrt(max(acc, 1e-12))   # clamp: keep δ_rel finite/large if factor broke
     end
     return true
+end
+
+# per-cycle variant: dense/sparse refresh every cycle (cheap); the exact
+# cholesky refresh is O(p³/6) (one triangular solve), so it runs only at the
+# sync cadence — between syncs the last good sd is kept (return false), same
+# semantics as the sparse backend's stale/frozen no-op
+_post_sd!(buf, st::AbstractEPState, c::Int, resync::Int) = _post_sd!(buf, st)
+function _post_sd!(buf::AbstractVector, st::CholeskyState, c::Int, resync::Int)
+    (c == 1 || c % resync == 0) || return false
+    return _post_sd!(buf, st)
 end
 
 # compact one-line show. NB: do NOT touch st.Q / st.Σ here — the getproperty
@@ -681,6 +719,98 @@ function apply_site!(st::CholeskyState, A::AM, δQ::DQM, δr::DRV; rmax::Float64
 end
 
 # ---------------------------------------------------------------------------
+# Reusable CHOLMOD dense workspaces for the per-site Σa solves (#7a of
+# perf_profile_v2.md): `ldiv!(buf, F, b)` calls cholmod_l_solve2 with NULL Y/E
+# handles, so CHOLMOD allocates and frees two dense p-vectors per call —
+# ~32 kB of GC churn per site at p=1000 and 56% of the samples of the sparse
+# Poisson GLM cycle. Here the solve goes straight into the caller's buffer
+# through persistent Y/E workspaces (CHOLMOD-allocated, grow-on-demand, one set
+# per thread because _fill_marg_cache! threads the solves). This is the same
+# cholmod_l_solve2 call with X aliased to the output buffer — bit-identical to
+# ldiv!(buf, F, b) (verified to 0 ulp) — at ~48 B/call instead of 32 kB.
+# The CHOLMOD internals are bound once via getfield (they are not public API;
+# Julia is pinned to 1.13 by [compat], where they exist); if a binding is
+# missing the code falls back to plain ldiv!.
+# ---------------------------------------------------------------------------
+const _CH = SparseArrays.CHOLMOD
+const _cm_solve2   = isdefined(_CH, :cholmod_l_solve2)   ? getfield(_CH, :cholmod_l_solve2)   : nothing
+const _cm_alloc_d  = isdefined(_CH, :cholmod_l_allocate_dense) ? getfield(_CH, :cholmod_l_allocate_dense) : nothing
+const _cm_free_d   = isdefined(_CH, :free!)              ? getfield(_CH, :free!)              : nothing
+const _cm_dense_st = isdefined(_CH, :cholmod_dense_struct) ? getfield(_CH, :cholmod_dense_struct) : Any
+const _cm_A        = isdefined(_CH, :CHOLMOD_A)          ? getfield(_CH, :CHOLMOD_A)          : 0
+const _cm_common   = isdefined(_CH, :getcommon)          ? getfield(_CH, :getcommon)          : nothing
+const _cm_xdtyp    = isdefined(_CH, :xdtyp)              ? getfield(_CH, :xdtyp)(Float64)     : 1
+const _cm_xtyp     = isdefined(_CH, :xtyp)               ? getfield(_CH, :xtyp)(Float64)      : 1
+const _cm_dtyp     = isdefined(_CH, :dtyp)               ? getfield(_CH, :dtyp)(Float64)      : 0
+const _CM_FAST = _cm_solve2 !== nothing && _cm_alloc_d !== nothing && _cm_free_d !== nothing &&
+                 _cm_common !== nothing && _cm_dense_st !== Any
+
+# per-thread solve workspace: wrappers for RHS/solution + persistent Y/E dense
+# workspaces. NB ownership: after every cholmod_l_solve2 call the caller owns
+# whatever *Y_Handle/*E_Handle point to (CHOLMOD may free and replace a supplied
+# workspace when it judges it unsuitable), so the handles are read back after
+# each call and the raw pointers are freed by the ws finalizer / on grow — never
+# wrapped in CHOLMOD.Dense (whose finalizer would double-free).
+mutable struct _CholmodSolveWS
+    cd_b :: _cm_dense_st                       # RHS wrapper (points at the RHS vector)
+    cd_x :: _cm_dense_st                       # solution wrapper (points at the output buffer)
+    rb   :: Base.RefValue{_cm_dense_st}        # preallocated Ref(cd_b) (arg3 handle)
+    xh   :: Base.RefValue{Ptr{_cm_dense_st}}   # X handle slot (arg5)
+    yh   :: Base.RefValue{Ptr{_cm_dense_st}}   # Y workspace handle slot (arg7)
+    eh   :: Base.RefValue{Ptr{_cm_dense_st}}   # E workspace handle slot (arg8)
+    yptr :: Ptr{_cm_dense_st}                  # current Y (read back from yh after each solve)
+    eptr :: Ptr{_cm_dense_st}                  # current E
+    ad   :: Vector{Float64}                    # densified-RHS scratch
+    dim  :: Int                                # dimension the scratch/workspaces were built for
+end
+
+function _free_cm_ws(w::_CholmodSolveWS)
+    for ptr in (w.yptr, w.eptr)
+        if ptr != C_NULL
+            _cm_free_d(ptr)
+        end
+    end
+    w.yptr = C_NULL
+    w.eptr = C_NULL
+    return nothing
+end
+
+function _CholmodSolveWS(p::Int)
+    cd_b = _cm_dense_st(); cd_x = _cm_dense_st()
+    yptr = _cm_alloc_d(p, 1, p, _cm_xdtyp, _cm_common(Int))
+    eptr = _cm_alloc_d(p, 1, p, _cm_xdtyp, _cm_common(Int))
+    w = _CholmodSolveWS(cd_b, cd_x, Ref(cd_b),
+                        Ref{Ptr{_cm_dense_st}}(C_NULL), Ref{Ptr{_cm_dense_st}}(C_NULL),
+                        Ref{Ptr{_cm_dense_st}}(C_NULL), yptr, eptr, Vector{Float64}(undef, p), p)
+    w.xh[] = pointer_from_objref(cd_x)
+    w.yh[] = yptr
+    w.eh[] = eptr
+    finalizer(_free_cm_ws, w)
+    return w
+end
+
+# point a cholmod_dense wrapper at a dense p-vector (no allocation)
+function _set_cm_dense!(cd, v::AbstractVector{Float64}, p::Int)
+    cd.nrow = p; cd.ncol = 1; cd.nzmax = p; cd.d = p
+    cd.x = pointer(v); cd.z = C_NULL
+    cd.xtype = _cm_xtyp; cd.dtype = _cm_dtyp
+    return cd
+end
+
+# grow the workspace to dimension p (frees the current C workspaces, allocates
+# fresh ones; each pointer is freed exactly once — by us)
+function _grow_cm_ws!(w::_CholmodSolveWS, p::Int)
+    w.dim = p
+    length(w.ad) < p && resize!(w.ad, p)
+    _free_cm_ws(w)
+    w.yptr = _cm_alloc_d(p, 1, p, _cm_xdtyp, _cm_common(Int))
+    w.eptr = _cm_alloc_d(p, 1, p, _cm_xdtyp, _cm_common(Int))
+    w.yh[] = w.yptr
+    w.eh[] = w.eptr
+    return w
+end
+
+# ---------------------------------------------------------------------------
 # SparseState: sparse Q (source of truth) + cached CHOLMOD factor.
 # Scenario 3B of linear_algebra.md — see sparse_backends.md for the package
 # investigation and benchmarks that motivated this design.
@@ -701,12 +831,26 @@ mutable struct SparseState{T} <: AbstractEPState
     shift :: T      # diagonal shift the last factorization needed (0 = Q was PD)
     approx_check :: Bool  # frozen && approx_check: downdates use the cached s (no refactor)
     ad :: Vector{T} # scratch: densified sparse RHS for ldiv! (grown on demand)
+    cws :: Vector{Union{_CholmodSolveWS,Nothing}}  # per-thread reusable CHOLMOD solve workspaces (#7a), lazily created
 end
 
 function SparseState(Q0::AbstractMatrix, r0::AbstractVector)
     Q = sparse(Q0)
     r = Vector{Float64}(r0)
-    st = SparseState{Float64}(Q, r, ldlt(Symmetric(Q)), Int[], Int[], Int[], zeros(Float64, size(Q,1)), 0.0, 1.0, true, false, false, 0.0, false, Float64[])
+    # PSD-singular base (intrinsic GMRF, src/intrinsic.jl): don't let the initial
+    # ldlt throw — factor a shifted copy as a placeholder; the ctor's sync! below
+    # runs the escalating-shift _sparse_ldlt! on the TRUE Q (symbolic re-analysis
+    # happens because the pattern fingerprint is empty), and the constraint site
+    # applied during the site init pins the null direction
+    F = try
+        ldlt(Symmetric(Q))
+    catch e
+        (e isa PosDefException || e isa ZeroPivotException) || rethrow()
+        scale = sum(abs, diag(Q)) / max(size(Q, 1), 1)
+        ldlt(Symmetric(Q + 1e-10*max(scale, 1.0)*I))
+    end
+    nth = max(Threads.nthreads(), 1)
+    st = SparseState{Float64}(Q, r, F, Int[], Int[], Int[], zeros(Float64, size(Q,1)), 0.0, 1.0, true, false, false, 0.0, false, Float64[], fill(nothing, nth))
     sync!(st)   # stale=true so this computes μ and logdetQ from the factor
     return st
 end
@@ -764,11 +908,93 @@ function ensure_fresh!(st::SparseState)
         if sh > 0
             @warn "SparseState: Q lost positive-definiteness inside a sweep; factorizing Q + εI with ε=$sh" maxlog=1
         end
-        LinearAlgebra.ldiv!(getfield(st, :μ), F, getfield(st, :r))
+        _solve_a_into!(getfield(st, :μ), st, getfield(st, :r))   # μ = F \ r (reusable workspace)
         st.logdetQ = logdet(F)
         st.stale = false
     end
     return st
+end
+
+# --- per-site Σa solves with reusable CHOLMOD workspaces (#7a) --------------
+
+# per-thread workspace for dimension p (created on first use, grown on demand);
+# nothing when the solve2 fast path is unavailable or the thread id exceeds the
+# preallocated range (falls back to ldiv!)
+function _cm_ws(st::SparseState, p::Int)
+    _CM_FAST || return nothing
+    cws = getfield(st, :cws)
+    tid = Threads.threadid()
+    tid <= length(cws) || return nothing
+    w = cws[tid]
+    if w === nothing
+        w = cws[tid] = _CholmodSolveWS(p)
+    elseif w.dim < p
+        _grow_cm_ws!(w, p)
+    end
+    return w
+end
+
+# cholmod_l_solve2 straight into `buf` with the persistent Y/E workspaces —
+# bit-identical to LinearAlgebra.ldiv!(buf, F, b) (same ccall, X aliased to buf,
+# Y/E supplied instead of allocated per call), ~48 B/call instead of ~32 kB at p=1000
+function _cm_solve2_into!(buf::Vector{Float64}, b::AbstractVector{Float64}, F, w::_CholmodSolveWS)
+    p = length(buf)
+    _set_cm_dense!(w.cd_b, b, p)
+    _set_cm_dense!(w.cd_x, buf, p)
+    w.xh[] = pointer_from_objref(w.cd_x)
+    w.yh[] = w.yptr
+    w.eh[] = w.eptr
+    GC.@preserve buf b w begin
+        status = _cm_solve2(_cm_A, F, w.rb, C_NULL, w.xh, C_NULL, w.yh, w.eh, _cm_common(Int))
+        status == 0 && error("SparseState: cholmod_l_solve2 failed (status=0)")
+    end
+    w.yptr = w.yh[]      # read back: CHOLMOD may have freed/replaced the workspaces
+    w.eptr = w.eh[]
+    return buf
+end
+
+# Σa = Q⁻¹a into `buf` for SparseState: reusable-workspace solve when available,
+# ldiv! fallback otherwise. A dense contiguous RHS is used in place; anything
+# else (sparse row, strided view) is densified into the workspace scratch first
+# (solve2 needs a dense RHS), reusing the buffer across sites.
+function _solve_a_into!(buf::Vector{Float64}, st::SparseState, a::AbstractVector)
+    F = getfield(st, :F)
+    p = length(buf)
+    w = _cm_ws(st, p)
+    if w !== nothing
+        if a isa StridedVector{Float64} && length(a) == p && stride(a, 1) == 1
+            return _cm_solve2_into!(buf, a, F, w)   # dense contiguous RHS: solve in place
+        end
+        ad = w.ad
+        fill!(ad, 0.0)
+        if a isa AbstractSparseVector
+            ii, vv = findnz(a)
+            @inbounds for k in eachindex(ii)
+                ad[ii[k]] = vv[k]
+            end
+        else
+            @inbounds for i in 1:p
+                ad[i] = a[i]
+            end
+        end
+        return _cm_solve2_into!(buf, ad, F, w)
+    end
+    # fallback (no solve2 internals): plain ldiv!, densifying into a fresh vector
+    if a isa Vector{Float64} && length(a) == p
+        return LinearAlgebra.ldiv!(buf, F, a)
+    end
+    ad = zeros(Float64, p)
+    if a isa AbstractSparseVector
+        ii, vv = findnz(a)
+        @inbounds for k in eachindex(ii)
+            ad[ii[k]] = vv[k]
+        end
+    else
+        @inbounds for i in 1:p
+            ad[i] = a[i]
+        end
+    end
+    return LinearAlgebra.ldiv!(buf, F, ad)
 end
 
 # freeze/thaw bracket one parallel (Jacobi) sweep: all cavity reads and site
@@ -834,10 +1060,14 @@ function Base.show(io::IO, ::MIME"text/plain", st::SparseState)
     print(io, "\n  μ: $(length(μ))-vector, ‖μ‖=$(norm(μ)), ‖r‖=$(norm(r))")
 end
 
-# Σa = Q⁻¹a via the cached factor (one sparse triangular solve pair)
+# Σa = Q⁻¹a via the cached factor (one sparse triangular solve pair), routed
+# through the reusable workspace solve (dense result, no per-call CHOLMOD
+# workspace allocation)
 function Σa(st::SparseState, a::AbstractVector)
     ensure_fresh!(st)
-    return st.F \ a
+    p = size(getfield(st, :Q), 1)
+    out = Vector{Float64}(undef, p)
+    return _solve_a_into!(out, st, a)
 end
 
 function reset!(st::SparseState, Q::AbstractMatrix, r::AbstractVector)
@@ -916,15 +1146,24 @@ function cavity(st::SparseState, A::AM, Qi::QM, ri::RV, power::Float64=1.0) wher
 end
 
 # accumulate a rank-1 update into the sparse Q only. Unary sites (nnz(a)==1,
-# the GMRF case) touch a single diagonal entry — do it directly, avoiding an
-# O(p) sparse outer product + broadcast per site.
+# the GMRF case) touch a single diagonal entry — do it directly. Multi-nnz
+# rows: a direct inbounds loop over supp(a)×supp(a) (entries already in Q's
+# pattern after init; setindex! inserts otherwise, exactly like the sparse
+# broadcast it replaces) instead of materializing the sparse outer product
+# `sa*sa'` plus the broadcast temporaries — O(nnz(Q)) allocation per site
+# before (#7b of perf_profile_v2.md: ~24% of the sparse GLM cycle and most of
+# its 17.9 GB/cycle).
 function _rank1_update_Q!(st::SparseState, a::AbstractVector, δq::Real)
     if a isa AbstractSparseVector && nnz(a) == 1
         i, v = findnz(a)
         st.Q[i[1], i[1]] += δq * v[1] * v[1]
     else
         sa = a isa AbstractSparseVector ? a : sparse(a)
-        st.Q .+= δq .* (sa * sa')
+        ii, vv = findnz(sa)
+        Q = getfield(st, :Q)
+        @inbounds for β in eachindex(ii), α in eachindex(ii)
+            Q[ii[α], ii[β]] += δq * (vv[α] * vv[β])
+        end
     end
     return st
 end
@@ -956,7 +1195,14 @@ function _updown_rank1!(st::SparseState, a::AbstractVector, δq::Real)
     getfield(st, :stale) && return false
     sa = a isa AbstractSparseVector ? a : sparse(a)
     i, v = findnz(sa)
-    p = size(sa, 1)
+    return _updown_rank1_core!(st, i, v, δq)
+end
+
+# core: up/downdate the cached factor by ±δq·v v' given the (unsorted) support
+# `i` and values `v` of the update vector in the ORIGINAL row order — the C
+# matrix passed to cholmod_updown is built directly in the permuted order
+function _updown_rank1_core!(st::SparseState, i::Vector{Int}, v::Vector{Float64}, δq::Real)
+    p = size(getfield(st, :Q), 1)
     iperm = getfield(st, :iperm)
     ri = iperm[i]                        # permuted rows
     if !issorted(ri)                     # CHOLMOD wants sorted rowval
@@ -970,6 +1216,30 @@ function _updown_rank1!(st::SparseState, a::AbstractVector, δq::Real)
     ok = SparseArrays.CHOLMOD.issuccess(getfield(st, :F))
     ok || setfield!(st, :stale, true)
     return ok
+end
+
+# rank-d (low-rank) update of the cached factor (#6 of perf_profile_v2.md):
+# Q += A'δQ A is applied as d sequential rank-1 updowns — eigendecompose the
+# d×d δQ = UΛU' and updown the factor by λⱼ·(A'uⱼ)(A'uⱼ)' for j = 1..d — instead
+# of marking the factor stale and refactoring per site (~29 s/cycle at n=150
+# in the LGM). The PD pre-check on K = I + SAA·δQ in the caller is exactly the
+# per-step condition (congruent to diag(1 + λⱼ sⱼ)), so a passing check cannot
+# fail an updown in exact arithmetic; if one still fails (roundoff / non-PD),
+# _updown_rank1_core! marks the factor stale and the caller falls back to a
+# full refactor from Q on the next read — the pre-change behavior.
+function _updown_rankd!(st::SparseState, As::SparseMatrixCSC, δQc::AbstractMatrix)
+    getfield(st, :stale) && return false
+    d = size(δQc, 1)
+    λ, U = eigen(Symmetric(Matrix(δQc)))
+    for j in 1:d
+        λj = λ[j]
+        abs(λj) == 0.0 && continue
+        b = As' * U[:, j]                # update vector A'uⱼ (sparse p-vector)
+        sb = b isa AbstractSparseVector ? b : sparse(b)
+        ii, vv = findnz(sb)
+        _updown_rank1_core!(st, ii, vv, λj) || return false
+    end
+    return true
 end
 
 # rank-1 apply: PD pre-check K = 1 + s·δq > 0 (the no-throw condition of a
@@ -1030,7 +1300,31 @@ function apply_site!(st::SparseState, a::AV, δq::Real, δr::Real, Sa, s::Float6
     return (δq, δr)
 end
 
-# rank-d apply (sparse A, e.g. gas pairwise sites): same pre-check, accumulate
+# accumulate a rank-d update Q += A'δQ A into the sparse Q only, restricted to
+# the (small) support of A's rows — a direct inbounds loop over supp×supp with
+# the |supp|×|supp| dense block B'δQ B (B = A[:, supp]). The sparse matmul +
+# broadcast it replaces materialized O(nnz(Q)) temporaries per rank-d site
+# (~260 kB/site at nnz(Q)=14k, the bulk of the remaining LGM allocations).
+function _rankd_update_Q!(st::SparseState, As::SparseMatrixCSC, δQc::AbstractMatrix)
+    _, jj, _ = findnz(As)                             # column indices touched by A
+    supp = unique!(sort!(jj))                         # support in R^p (size ≤ nnz(A))
+    B = Matrix(As[:, supp])                           # d × |supp| dense block
+    M = B' * Matrix(δQc) * B                          # |supp| × |supp| update block
+    Q = getfield(st, :Q)
+    @inbounds for β in eachindex(supp), α in eachindex(supp)
+        Q[supp[α], supp[β]] += M[α, β]
+    end
+    return st
+end
+
+# rank-d apply (sparse A, e.g. gas pairwise sites, LGM non-edge sites): same
+# PD pre-check and backtracking as before, then — outside frozen sweeps — a
+# rank-d low-rank update of the factor (d sequential rank-1 updowns,
+# _updown_rankd!, #6) instead of stale + full refactor per site. Q and r are
+# mirrored exactly as before (source of truth); on a successful updown run μ
+# and logdetQ are refreshed from the updowned factor (one solve, O(nnz L));
+# on failure (or inside a frozen sweep) the factor is marked stale and
+# refactored from Q on the next read — the previous behavior.
 function apply_site!(st::SparseState, A::AM, δQ::DQM, δr::DRV; rmax::Float64=1e12) where {AM<:AbstractMatrix, DQM<:AbstractMatrix, DRV<:AbstractVector}
     ensure_fresh!(st)
     SA = st.F \ A'                       # Σ A' (sparse)
@@ -1047,8 +1341,18 @@ function apply_site!(st::SparseState, A::AM, δQ::DQM, δr::DRV; rmax::Float64=1
     end
     (isposdef(Symmetric(Matrix(K))) && maximum(abs.(δrc)) <= rmax) || return nothing
     As = A isa SparseMatrixCSC ? A : sparse(A)   # keep the Q update sparse
-    st.Q .+= As' * sparse(δQc) * As
+    _rankd_update_Q!(st, As, δQc)
     st.r .+= As' * δrc
-    st.stale = true
+    if !getfield(st, :frozen) && _updown_rankd!(st, As, δQc)
+        # factor updowned in place (stays fresh — no refactor per rank-d site):
+        # refresh μ = F\r and logdetQ from the updowned factor. Guard: if the
+        # updowned factor yields non-finite μ/logdetQ (numerical breakdown),
+        # fall back to the refactor-from-Q path on the next read.
+        st.logdetQ = logdet(getfield(st, :F))
+        _solve_a_into!(getfield(st, :μ), st, getfield(st, :r))
+        (isfinite(st.logdetQ) && all(isfinite, getfield(st, :μ))) || setfield!(st, :stale, true)
+    else
+        st.stale = true                  # frozen sweep, or a failed updown: refactor from Q on next read
+    end
     return (δQc, δrc)
 end

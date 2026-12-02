@@ -16,7 +16,8 @@ updates can dispatch on it.
 
 The offset is used to modify the linear predictor, a useful feature in certain
 cases (like Poisson models). `Site` is **mutable** (the `offset` field can be
-changed in place with [`set_offset!`](@ref)), so a hyperparameter carried by
+changed in place with `set_lik_hyperpar!(s, :offset, o)` — see
+[`set_lik_hyperpar!`](@ref)), so a hyperparameter carried by
 the site offset can be moved without rebuilding the model — see the `:sites`
 path of `ep_grid(...; hp=...)`.
 """
@@ -32,17 +33,27 @@ Site(A::AbstractMatrix, y, lik, offset::Real) = Site{size(A,1),typeof(A),typeof(
 Site(A::AbstractMatrix, y, lik, offset::AbstractVector) =
     throw(ArgumentError("Site offset must be a scalar (got a vector); for rank-d sites a scalar offset broadcasts over the components of η = A*x"))
 
-"""
-    set_offset!(s::Site, offset)
+lik_hyperpar_names(::Type{<:Site}) = (:offset,)   # site-level name; likelihood names are forwarded to s.lik
 
-Set the scalar offset of a `Site` **in place** (η = A*x + offset). Used by
-hyperparameter sweeps (`ep_grid(...; hp=[:sites, (G,o) -> set_offset!(G.model.sites[i], o)])`)
-to move an offset parameter without rebuilding the model; the offset enters
-the tilted moments at the next `fit!`.
 """
-function set_offset!(s::Site, offset::Real)
-    s.offset = Float64(offset)
-    return s
+    set_lik_hyperpar!(s::Site, name::Symbol, value) -> s
+
+Site-level method of [`set_lik_hyperpar!`](@ref): `:offset` sets the scalar
+offset of the site **in place** (η = A*x + offset); any other name is forwarded
+to the site's likelihood (`set_lik_hyperpar!(s.lik, name, value)`), e.g.
+`set_lik_hyperpar!(G.model.sites[1], :σ, 0.5)` on a `GLik` site.
+Used by hyperparameter sweeps
+(`ep_grid(...; hp=[(:sites, (G,o) -> set_lik_hyperpar!(G.model.sites[1], :offset, o))])`)
+to move an offset (or likelihood) parameter without rebuilding the model; the
+new value enters the tilted moments at the next `fit!`.
+"""
+function set_lik_hyperpar!(s::Site, name::Symbol, value)
+    if name === :offset
+        value isa Real || throw(ArgumentError("Site: offset must be a real number, got $(typeof(value))"))
+        s.offset = Float64(value)
+        return s
+    end
+    return set_lik_hyperpar!(s.lik, name, value)
 end
 
 function Base.show(io::IO, s::Site{d}) where d
@@ -51,12 +62,25 @@ function Base.show(io::IO, s::Site{d}) where d
 end
 
 """
-    EPModel(Q0, sites; r0=zeros(m))
+    EPModel(Q0, sites; r0=zeros(m), constraints=nothing, constraint_σ=1e-6,
+            project_r0=false)
 
 Product-structure model p(x) ∝ exp(-.5 x'Q0 x + r0'x) ∏_i f_i(A_i x + offset_i)
 (site offsets default to 0).
 Q0 keeps its own type (Matrix, Diagonal, SparseMatrixCSC, ...), so sparse
 or diagonal prior precisions are stored without densification.
+
+`constraints=C` (a k×p matrix) declares the linear equality constraints
+`C x = 0` of an intrinsic GMRF (ICAR sum-to-zero, RW2 level+slope, ...):
+one **tight-Gaussian constraint site** `Site(C, zeros(k), TightConstraintLik(constraint_σ))`
+is appended to `sites` (see [`add_constraint!`](@ref), src/intrinsic.jl), so the
+ridge `C'C/σ²` enters `Q` through the ordinary EP site updates and every state
+backend works unchanged. `Q0` itself may be singular (improper prior) — the
+constraint site pins its null space. Properness is checked at construction
+([`check_constraints`](@ref)): `C'r0 ≈ 0` is required (else the constrained base
+measure is improper — an `ArgumentError` is thrown, unless `project_r0=true`,
+which projects `r0 ← r0 − C'(CC')⁻¹C r0` with a warning), and `Q0 + C'C` must be
+positive definite (the constraints must pin `null(Q0)`).
 """
 struct EPModel{Q,S<:AbstractSite}
     Q0 :: Q
@@ -64,8 +88,18 @@ struct EPModel{Q,S<:AbstractSite}
     sites :: Vector{S}
 end
 
-function EPModel(Q0::AbstractMatrix, sites::Vector{S}; r0=zeros(size(Q0,1))) where S<:AbstractSite
-    EPModel{typeof(Q0),S}(Q0, Vector{Float64}(r0), sites)
+function EPModel(Q0::AbstractMatrix, sites::Vector{S};
+                 r0=zeros(size(Q0,1)), constraints=nothing, constraint_σ::Real=1e-6,
+                 project_r0::Bool=false) where S<:AbstractSite
+    r0v = Vector{Float64}(r0)
+    if constraints !== nothing
+        check_constraints(Q0, r0v, constraints; project_r0=project_r0)
+        # idempotent: skip if a constraint site for the same C is already present
+        already = any(s -> s.lik isa TightConstraintLik && size(s.A) == size(constraints) &&
+                           Matrix(s.A) == Matrix(constraints), sites)
+        already || (sites = add_constraint!(sites, constraints; σ=constraint_σ))  # may widen eltype
+    end
+    return EPModel{typeof(Q0),eltype(sites)}(Q0, r0v, sites)
 end
 
 dim(M::EPModel) = size(M.Q0, 1)

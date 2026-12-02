@@ -29,7 +29,7 @@ end
     for A in (_tridiag_spd(60; rng=rng), _lap2d_spd(8), _random_spd(40; rng=rng))
         A = Symmetric(sparse(A))
         F = ldlt(A)
-        Z, perm = takahashi_selected_inverse(F)
+        Z, perm = GaussianEP.takahashi_selected_inverse(F)
         Ainv = inv(Matrix(A))
         # every nonzero of Z matches the dense inverse at the permuted position
         I_, J_, V_ = findnz(Z)
@@ -41,7 +41,7 @@ end
         L = sparse(F.LD)
         @test nnz(Z) == nnz(sparse(L + L' + I))
         # diagonal in original ordering
-        d = takahashi_diag(F)
+        d = GaussianEP.takahashi_diag(F)
         @test d ≈ diag(Ainv) atol = 1e-8
         @test all(>(0), d)
     end
@@ -57,12 +57,12 @@ end
     G = ep(M; backend=:sparse, qr=QuadRule(40), maxcycles=60, tol=1e-8, verbose=false)
     st = G.state
     @test st isa GaussianEP.SparseState
-    mv = marginal_variances(G)
+    mv = GaussianEP.marginal_variances(G)
     Σdense = Matrix(cov(st))               # dense inverse via the state accessor (public cov(G) throws on SparseState, small p)
     @test mv ≈ diag(Σdense) atol = 1e-8
     @test se(G) ≈ sqrt.(diag(Σdense)) atol = 1e-8
     @test var(G) ≈ diag(Σdense) atol = 1e-8
-    Z = selected_inverse(st)
+    Z = GaussianEP.selected_inverse(st)
     I_, J_, V_ = findnz(Z)
     for k in eachindex(V_)
         @test V_[k] ≈ Σdense[I_[k], J_[k]] atol = 1e-8

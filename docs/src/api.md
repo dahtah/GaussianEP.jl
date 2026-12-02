@@ -31,8 +31,10 @@ tilted_moments
 ## Likelihoods
 
 ```@docs
+GLik
 Logit
 PoisLik
+PoisLikA
 ProbitLik
 HardSphere
 IsingLik
@@ -41,6 +43,19 @@ RepulseLik
 ConfineLik
 LaplaceLik
 SpikeSlabLik
+BinomialLik
+```
+
+## Likelihood and site hyperparameters
+
+Mutable likelihoods (`GLik`, `PoisLikA`, `SpikeSlabLik`, `BinomialLik`, `HardSphere`,
+`LaplaceLik`, `RepulseLik`, `TightConstraintLik`) and `Site` carry their
+hyperparameters in place via one generic entry point — used by
+`ep_grid(...; hp=[(:sites, apply!)])` sweeps:
+
+```@docs
+set_lik_hyperpar!
+lik_hyperpar_names
 ```
 
 ## Model builders
@@ -58,6 +73,10 @@ spike_slab_lm
 ```@docs
 glm_regpath
 glm_autotune
+ep_grid
+RegPath
+AutoTuneResult
+EPGridResult
 ```
 
 ## Legacy GLM interface

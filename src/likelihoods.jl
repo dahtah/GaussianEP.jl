@@ -1,6 +1,112 @@
 #basic idea of Likelihood type stolen from GaussianProcesses.jl
 abstract type Likelihood end
 
+# ── set_lik_hyperpar!: ONE generic entry point for likelihood/site hyperparameters ──
+# (This replaces the old per-field setters set_σ!/set_a!/set_w!/set_τ2!/set_k!/set_n!,
+# which were hard-removed; set_offset! became set_lik_hyperpar!(::Site, :offset, v),
+# defined in src/model.jl. The base-measure setters set_Q0!/set_r0!/set_tau!/rebuild!
+# still exist but are NOT exported — call them as GaussianEP.set_Q0!(G, ...) etc.)
+
+"""
+    lik_hyperpar_names(T::Type{<:Likelihood}) -> Tuple{Vararg{Symbol}}
+    lik_hyperpar_names(lik::Likelihood)         -> Tuple{Vararg{Symbol}}
+
+Names of the **settable** hyperparameters of a likelihood type, for use with
+[`set_lik_hyperpar!`](@ref). Empty for likelihoods that take all their parameters
+at construction (e.g. `Logit()`). Function-valued fields (e.g. `BinomialLik.invlink`,
+`RepulseLik.H`) are never settable — reconstruct the likelihood instead.
+"""
+lik_hyperpar_names(::Type{<:Likelihood}) = ()
+lik_hyperpar_names(x) = lik_hyperpar_names(typeof(x))
+
+# unknown name / unsupported likelihood: informative ArgumentError. If `name` is a
+# FIELD of the likelihood but not a settable numeric hyperparameter (function-valued
+# field such as BinomialLik.invlink or RepulseLik.H), say so and point at
+# reconstruction (maintainer decision Q5).
+function _unknown_lik_hyperpar(lik, name::Symbol)
+    T = typeof(lik)
+    if name ∈ fieldnames(T)
+        throw(ArgumentError("$T: field :$name is not a settable hyperparameter " *
+              "(function-valued fields are fixed at construction) — reconstruct the " *
+              "likelihood with the new value instead"))
+    end
+    sup = lik_hyperpar_names(T)
+    throw(ArgumentError("$T has no settable hyperparameter :$name; supported: " *
+          (isempty(sup) ? "(none — take hyperparameters at construction)" :
+                          join((":" * string(s) for s in sup), ", "))))
+end
+
+_as_float(value, T, name) =
+    value isa Real ? Float64(value) :
+    throw(ArgumentError("$T: :$name must be a real number, got $(typeof(value))"))
+
+"""
+    set_lik_hyperpar!(lik, name::Symbol, value)            -> lik
+    set_lik_hyperpar!(lik; name=value, ...)                -> lik   (kwargs convenience)
+    set_lik_hyperpar!(lik, names::AbstractVector{Symbol}, values) -> lik
+    set_lik_hyperpar!(lik, :name => value, ...)            -> lik   (pairs form)
+    set_lik_hyperpar!(s::Site, name::Symbol, value)        -> s     (:offset at site level,
+                                                                    other names forward to s.lik)
+
+Set likelihood (or site) hyperparameter(s) **in place** and return the object, so
+hyperparameter sweeps (`ep_grid(...; hp=[(:sites, apply!)])`) can move a parameter
+without rebuilding the model or the `EPApprox` — the next `fit!` picks the new value
+up through the site updates. One method per likelihood type; the supported names are
+listed by [`lik_hyperpar_names`](@ref) and validation matches the constructors
+(e.g. `σ > 0`, `0 ≤ w ≤ 1`, `0 ≤ k ≤ n`).
+
+Examples:
+```julia
+set_lik_hyperpar!(G.model.sites[1].lik, :σ, 0.5)                 # GLik / TightConstraintLik
+set_lik_hyperpar!(l, :a, 0.25)                                   # PoisLikA
+set_lik_hyperpar!(l; w=0.3, τ2=9.0)                              # SpikeSlabLik (kwargs)
+set_lik_hyperpar!(bl, [:k, :n], (5, 8))                          # BinomialLik (vector form)
+set_lik_hyperpar!(bl, :k => 5, :n => 8)                          # BinomialLik (pairs form)
+set_lik_hyperpar!(G.model.sites[1], :offset, 0.7)                # Site offset
+# ep_grid closure:
+hp = [(:sites, (G, σ) -> set_lik_hyperpar!(G.model.sites[1].lik, :σ, σ))]
+```
+
+Unknown names throw an `ArgumentError` listing the supported names; function-valued
+fields (e.g. `:invlink`, `:H`) are rejected with a "reconstruct the likelihood"
+message. User-defined `mutable struct MyLik <: Likelihood ... end` extends the API by
+adding `GaussianEP.set_lik_hyperpar!(::MyLik, ::Symbol, ::Any)` and
+`GaussianEP.lik_hyperpar_names(::Type{<:MyLik})`.
+"""
+function set_lik_hyperpar! end
+
+# fallback: any likelihood with an unsupported name
+set_lik_hyperpar!(lik::Likelihood, name::Symbol, value) = _unknown_lik_hyperpar(lik, name)
+# catch-all: first argument must be a Likelihood or a Site
+set_lik_hyperpar!(x, name::Symbol, value) =
+    throw(ArgumentError("set_lik_hyperpar! is defined for Likelihood and Site objects, got $(typeof(x))"))
+
+# kwargs convenience: set_lik_hyperpar!(l; w=0.3, τ2=9.0)
+function set_lik_hyperpar!(x; kw...)
+    isempty(kw) && throw(ArgumentError("set_lik_hyperpar!: no hyperparameter keyword given"))
+    for (k, v) in pairs(kw)
+        set_lik_hyperpar!(x, k, v)
+    end
+    return x
+end
+# vector-of-names + values form (grid code carrying names/values as data, Q7)
+function set_lik_hyperpar!(x, names::AbstractVector{Symbol}, values)
+    length(names) == length(values) ||
+        throw(DimensionMismatch("set_lik_hyperpar!: got $(length(names)) names but $(length(values)) values"))
+    for (n, v) in zip(names, values)
+        set_lik_hyperpar!(x, n, v)
+    end
+    return x
+end
+# pairs form: set_lik_hyperpar!(l, :w => 0.3, :τ2 => 9.0)
+function set_lik_hyperpar!(x, p::Pair{Symbol}, ps::Pair{Symbol}...)
+    set_lik_hyperpar!(x, p.first, p.second)
+    for q in ps
+        set_lik_hyperpar!(x, q.first, q.second)
+    end
+    return x
+end
+
 # CONVENTION (status.md TODO "log_ml constant bookkeeping"): the built-in
 # observation likelihoods are FULLY NORMALIZED inside `log_dens` —
 # `log_dens(lik, η, y)` is the log observation density/pmf `log p(y | η)`,
@@ -32,25 +138,21 @@ identical, so the EP fixed point is unchanged, only the constant `-log σ`
 moves into `log_dens`.) Because `log_dens` is normalized, `log_ml(G)` is the
 full log marginal likelihood `log m(y)` for Gaussian observation models.
 `GLik()` is the unit-variance case `σ = 1`, bit-identical to
-`-.5*(η-y)^2 - .5*log(2π)`.
+`-.5*(η-y)^2 - .5*log(2π)`. The noise level can be moved **in place** with
+`set_lik_hyperpar!(g, :σ, σ)` (σ > 0 required; see [`set_lik_hyperpar!`](@ref)) —
+`GLik` is mutable so that the field can be changed without rebuilding the model.
 """
 mutable struct GLik <: Likelihood
     σ :: Float64
 end
 GLik() = GLik(1.0)
 
-"""
-    set_σ!(g::GLik, σ)
-
-Set the noise standard deviation of a `GLik` **in place** (σ > 0 required).
-Used by hyperparameter sweeps (`ep_grid(...; hp=[:sites, ...])`) to move a
-likelihood parameter without rebuilding the model or the `EPApprox` — the EP
-site updates then pick up the new σ on the next `fit!`. Construction syntax
-is unchanged; `GLik` is mutable so that the field can be changed in place.
-"""
-function set_σ!(g::GLik, σ::Real)
+lik_hyperpar_names(::Type{<:GLik}) = (:σ,)
+function set_lik_hyperpar!(g::GLik, name::Symbol, value)
+    name === :σ || _unknown_lik_hyperpar(g, name)
+    σ = _as_float(value, "GLik", :σ)
     σ > 0 || throw(ArgumentError("GLik: σ must be positive, got $σ"))
-    g.σ = Float64(σ)
+    g.σ = σ
     return g
 end
 
@@ -98,23 +200,20 @@ Poisson likelihood with exponential (log) link and rate scale `a`:
 `log_dens(PoisLikA(a), η, y) = y*(η + log a) - a*exp(η) - lgamma(1+y)`,
 i.e. `y ~ Poisson(a*exp(η))`. Used for binned Poisson-process counts in
 log-Gaussian Cox models, where `a` is the cell area (`PoisLik()` is the
-a = 1 special case). Tilted moments go through the generic quadrature path.
+a = 1 special case). The rate scale can be moved **in place** with
+`set_lik_hyperpar!(l, :a, a)` (a > 0 required; see [`set_lik_hyperpar!`](@ref)).
+Tilted moments go through the generic quadrature path.
 """
 mutable struct PoisLikA <: Likelihood
     a :: Float64
 end
 
-"""
-    set_a!(l::PoisLikA, a)
-
-Set the rate scale `a` of a `PoisLikA` **in place** (a > 0 required), e.g. the
-cell area of an LGCP model. Used by hyperparameter sweeps
-(`ep_grid(...; hp=[:sites, ...])`) to move a likelihood parameter without
-rebuilding the model.
-"""
-function set_a!(l::PoisLikA, a::Real)
+lik_hyperpar_names(::Type{<:PoisLikA}) = (:a,)
+function set_lik_hyperpar!(l::PoisLikA, name::Symbol, value)
+    name === :a || _unknown_lik_hyperpar(l, name)
+    a = _as_float(value, "PoisLikA", :a)
     a > 0 || throw(ArgumentError("PoisLikA: a must be positive, got $a"))
-    l.a = Float64(a)
+    l.a = a
     return l
 end
 
@@ -146,9 +245,21 @@ Hard constraint `|η| ≤ R` in d = 1 (indicator of the interval `[-R, R]`).
 `log_dens(HardSphere(R), η, y)` is `0` inside and `-Inf` outside. Tilted
 moments are analytic (truncated-normal closed forms via `erf`,
 `src/moments.jl`), so quadrature is never called on this likelihood.
+The radius can be moved **in place** with `set_lik_hyperpar!(h, :R, R)`
+(R > 0 required; see [`set_lik_hyperpar!`](@ref)); `HardSphere` is mutable
+for that purpose.
 """
-struct HardSphere <: Likelihood
+mutable struct HardSphere <: Likelihood
     R :: Float64
+end
+
+lik_hyperpar_names(::Type{<:HardSphere}) = (:R,)
+function set_lik_hyperpar!(h::HardSphere, name::Symbol, value)
+    name === :R || _unknown_lik_hyperpar(h, name)
+    R = _as_float(value, "HardSphere", :R)
+    R > 0 || throw(ArgumentError("HardSphere: R must be positive, got $R"))
+    h.R = R
+    return h
 end
 
 log_dens(h::HardSphere, η, y) = abs(η) <= h.R ? 0.0 : -Inf
@@ -206,23 +317,24 @@ mutable struct BinomialLik{F} <: Likelihood
     end
 end
 
-"""
-    set_k!(bl::BinomialLik, k)   /   set_n!(bl::BinomialLik, n)
-
-Set the observed count `k` (resp. the number of trials `n`) of a
-`BinomialLik` **in place** (0 ≤ k ≤ n, n ≥ 1 required). Used by
-hyperparameter sweeps (`ep_grid(...; hp=[:sites, ...])`) to move the
-observation carried by the likelihood without rebuilding the site.
-"""
-function set_k!(bl::BinomialLik, k::Integer)
-    0 <= k <= bl.n || throw(ArgumentError("need 0 ≤ k ≤ n=$(bl.n), got k=$k"))
-    bl.k = Int(k)
-    return bl
-end
-function set_n!(bl::BinomialLik, n::Integer)
-    n >= 1 || throw(ArgumentError("need n ≥ 1, got n=$n"))
-    bl.k <= n || throw(ArgumentError("need k=$(bl.k) ≤ n=$n"))
-    bl.n = Int(n)
+# The observation (k, n) carried by the likelihood can be moved **in place** with
+# `set_lik_hyperpar!(bl, :k, k)` / `set_lik_hyperpar!(bl, :n, n)` (0 ≤ k ≤ n, n ≥ 1
+# required; see [`set_lik_hyperpar!`](@ref)). `invlink` is function-valued and NOT
+# settable — reconstruct as `BinomialLik(newlink, k, n)`.
+lik_hyperpar_names(::Type{<:BinomialLik}) = (:k, :n)
+function set_lik_hyperpar!(bl::BinomialLik, name::Symbol, value)
+    if name === :k
+        value isa Integer || throw(ArgumentError("BinomialLik: k must be an integer, got $(typeof(value))"))
+        0 <= value <= bl.n || throw(ArgumentError("BinomialLik: need 0 ≤ k ≤ n=$(bl.n), got k=$value"))
+        bl.k = Int(value)
+    elseif name === :n
+        value isa Integer || throw(ArgumentError("BinomialLik: n must be an integer, got $(typeof(value))"))
+        value >= 1 || throw(ArgumentError("BinomialLik: need n ≥ 1, got n=$value"))
+        bl.k <= value || throw(ArgumentError("BinomialLik: need k=$(bl.k) ≤ n=$value"))
+        bl.n = Int(value)
+    else
+        _unknown_lik_hyperpar(bl, name)
+    end
     return bl
 end
 
@@ -271,18 +383,43 @@ end
 #η = x_i - x_j; center is used when one of the two particles is pinned
 """
     RepulseLik(β, H; center=nothing)
+    RepulseLik(β, H, center)
 
 Pairwise repulsion factor `exp(-β H(‖η - center‖))` for a gas model, with
 `η = x_i - x_j`; `center=nothing` means the origin (used when one of the two
-particles is pinned).
+particles is pinned). `center` may also be a real or a vector of reals
+(it broadcasts against `η`).
+
+The scalar hyperparameters can be moved **in place** with
+`set_lik_hyperpar!(r, :β, β)` and `set_lik_hyperpar!(r, :center, c)` (see
+[`set_lik_hyperpar!`](@ref)); `RepulseLik` is mutable for that purpose. `H` is
+function-valued and NOT settable — reconstruct as `RepulseLik(β, newH; center=c)`.
+NB: the type parameter `C` of the old `RepulseLik{F,C}` was dropped so that
+`:center` is always settable in place; the field is now
+`center :: Union{Nothing, Real, AbstractVector{<:Real}}`.
 """
-struct RepulseLik{F,C} <: Likelihood
+mutable struct RepulseLik{F} <: Likelihood
     β :: Float64
     H :: F       # H(r) for r ≥ 0
-    center :: C  # nothing means the origin
+    center :: Union{Nothing, Real, AbstractVector{<:Real}}  # nothing means the origin
 end
 
 RepulseLik(β, H) = RepulseLik(β, H, nothing)
+
+lik_hyperpar_names(::Type{<:RepulseLik}) = (:β, :center)
+function set_lik_hyperpar!(r::RepulseLik, name::Symbol, value)
+    if name === :β
+        β = _as_float(value, "RepulseLik", :β)
+        r.β = β          # interaction strength: any real (repulsion for β > 0)
+    elseif name === :center
+        (value === nothing || value isa Real || value isa AbstractVector{<:Real}) ||
+            throw(ArgumentError("RepulseLik: center must be nothing, a real, or a vector of reals, got $(typeof(value))"))
+        r.center = value
+    else
+        _unknown_lik_hyperpar(r, name)
+    end
+    return r
+end
 
 log_dens(r::RepulseLik, η, y) = -r.β * r.H(norm(r.center === nothing ? η : η .- r.center))
 
@@ -308,10 +445,21 @@ log_dens(c::ConfineLik, η, y) = -c.V(η)
 Laplace (double-exponential) prior factor, normalized:
 `log_dens(LaplaceLik(λ), η, y) = log(λ/2) - λ*abs(η)`. Used in the sparse
 linear model (`sparse_lm`), where the non-Gaussian sites are prior factors
-on the coefficients.
+on the coefficients. The rate can be moved **in place** with
+`set_lik_hyperpar!(l, :λ, λ)` (λ > 0 required; see [`set_lik_hyperpar!`](@ref));
+`LaplaceLik` is mutable for that purpose.
 """
-struct LaplaceLik <: Likelihood
+mutable struct LaplaceLik <: Likelihood
     λ :: Float64
+end
+
+lik_hyperpar_names(::Type{<:LaplaceLik}) = (:λ,)
+function set_lik_hyperpar!(l::LaplaceLik, name::Symbol, value)
+    name === :λ || _unknown_lik_hyperpar(l, name)
+    λ = _as_float(value, "LaplaceLik", :λ)
+    λ > 0 || throw(ArgumentError("LaplaceLik: λ must be positive, got $λ"))
+    l.λ = λ
+    return l
 end
 
 log_dens(l::LaplaceLik, η, y) = log(l.λ/2) - l.λ*abs(η)
@@ -337,23 +485,26 @@ mutable struct SpikeSlabLik <: Likelihood
     τ2 :: Float64   # slab variance
 end
 
-"""
-    set_w!(l::SpikeSlabLik, w)   /   set_τ2!(l::SpikeSlabLik, τ2)
-
-Set the spike probability `w` (0 ≤ w ≤ 1) resp. the slab variance `τ2` (> 0)
-of a `SpikeSlabLik` **in place**. Used by hyperparameter sweeps over `(w, τ2)`
-(`ep_grid(...; hp=[:sites, (G,w) -> set_w!(G.model.sites[i].lik, w)])`): the
-analytic tilted-moment rule and `inclusion_probs` read `l.w`/`l.τ2` at every
-site update, so the next `fit!` picks the new value up with no rebuild.
-"""
-function set_w!(l::SpikeSlabLik, w::Real)
-    0 <= w <= 1 || throw(ArgumentError("SpikeSlabLik: w must be in [0,1], got $w"))
-    l.w = Float64(w)
-    return l
-end
-function set_τ2!(l::SpikeSlabLik, τ2::Real)
-    τ2 > 0 || throw(ArgumentError("SpikeSlabLik: τ2 must be positive, got $τ2"))
-    l.τ2 = Float64(τ2)
+# The hyperparameters (w, τ2) can be moved **in place** with
+# `set_lik_hyperpar!(l, :w, w)` / `set_lik_hyperpar!(l, :τ2, τ2)` or together via
+# `set_lik_hyperpar!(l; w=..., τ2=...)` (see [`set_lik_hyperpar!`](@ref)) — used by
+# hyperparameter sweeps over (w, τ2), e.g.
+# `ep_grid(...; hp=[(:sites, (G,w) -> set_lik_hyperpar!(G.model.sites[1].lik, :w, w))])`.
+# The analytic tilted-moment rule and `inclusion_probs` read `l.w`/`l.τ2` at every
+# site update, so the next `fit!` picks the new value up with no rebuild.
+lik_hyperpar_names(::Type{<:SpikeSlabLik}) = (:w, :τ2)
+function set_lik_hyperpar!(l::SpikeSlabLik, name::Symbol, value)
+    if name === :w
+        w = _as_float(value, "SpikeSlabLik", :w)
+        0 <= w <= 1 || throw(ArgumentError("SpikeSlabLik: w must be in [0,1], got $w"))
+        l.w = w
+    elseif name === :τ2
+        τ2 = _as_float(value, "SpikeSlabLik", :τ2)
+        τ2 > 0 || throw(ArgumentError("SpikeSlabLik: τ2 must be positive, got $τ2"))
+        l.τ2 = τ2
+    else
+        _unknown_lik_hyperpar(l, name)
+    end
     return l
 end
 

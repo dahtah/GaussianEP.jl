@@ -99,22 +99,26 @@ end
 
 `diag(Σ)` — the posterior marginal variances. Sparse backend: Takahashi
 selected inversion on the cached CHOLMOD factor (no p solves, no dense
-inverse). Dense: `diag(Σ)`. Cholesky: O(p²) recurrence from the factor.
+inverse). Dense: `diag(Σ)`. Cholesky: column norms of `L⁻¹` (one triangular
+solve with the factor).
 """
 marginal_variances(st::DenseState) = diag(st.Σ)
 
 function marginal_variances(st::CholeskyState)
+    # diag(Q⁻¹) = column squared norms of L⁻¹ (Q = L L'), via one triangular
+    # solve L X = I. NB: the O(p²) recurrence d_i = (1 + Σ_{k>i} L_ki² d_k)/L_ii²
+    # is NOT an identity for diag((LL')⁻¹) — wrong even at cond(Q) = 3.
     L = st.C.L
     p = size(L, 1)
+    X = Matrix(L) \ Matrix{Float64}(I, p, p)     # L⁻¹, lower triangular
     d = Vector{Float64}(undef, p)
-    @inbounds for i in p:-1:1
-        acc = 1.0
-        lii = L[i, i]
-        for k in (i+1):p
-            lki = L[k, i]
-            acc += lki * lki * d[k]
+    @inbounds for i in 1:p
+        acc = 0.0
+        for k in i:p
+            x = X[k, i]
+            acc += x * x
         end
-        d[i] = acc / (lii * lii)
+        d[i] = acc
     end
     return d
 end

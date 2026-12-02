@@ -17,19 +17,29 @@ include("takahashi.jl")
 include("ep.jl")
 include("regpath.jl")
 include("spikeslab.jl")
+include("intrinsic.jl")
+include("lgm.jl")
 include("interface.jl")
 
-export QuadRule, GLMSites, Logit, PoisLik, PoisLikA, ep_glm,log_ml,se,logdensity,
-       takahashi_selected_inverse, takahashi_diag, selected_inverse, marginal_variances,
-       Site, EPModel, EPApprox, ep, fit!, tilted_moments, cavity_quadratic_moments,
-       IsingLik, GaussLik, RepulseLik, ConfineLik, LaplaceLik, SpikeSlabLik,
-       ProbitLik, HardSphere, BinomialLik,
-       set_σ!, set_a!, set_w!, set_τ2!, set_k!, set_n!, set_offset!,
+# User-facing API only (see PROPOSAL.md). Internal helpers are NOT exported but
+# remain reachable qualified, e.g. GaussianEP.set_Q0!, GaussianEP.rebuild!,
+# GaussianEP.set_tau!, GaussianEP.set_r0!, GaussianEP.takahashi_diag,
+# GaussianEP.marginal_variances, GaussianEP.selected_inverse,
+# GaussianEP.cavity_quadratic_moments, GaussianEP.adaptive_trap_moments_1d,
+# GaussianEP.moment_disagreement.
+export QuadRule, trap_rule,
+       ep, fit!, EPModel, EPApprox, Site, log_ml, log_ml_ub, logdensity, converged, se, safe_se, tilted_moments,
+       GLik, Logit, PoisLik, PoisLikA, ProbitLik, GaussLik, IsingLik, HardSphere,
+       RepulseLik, ConfineLik, LaplaceLik, SpikeSlabLik, BinomialLik,
+       set_lik_hyperpar!, lik_hyperpar_names,
        glm_model, ising_model, gas_model, sparse_lm, spike_slab_lm,
        gmrf_model, gmrf_1d, lgcp_model, lgcp_model_spde, matern_precision_2d,
-       glm_regpath, glm_autotune, ep_grid, warm_start, converged, log_ml_ub,
-       rebuild!, set_Q0!, set_r0!, set_tau!,
-       trap_rule, adaptive_trap_moments_1d, moment_disagreement,
-       spike_slab_glm, inclusion_probs, support, slab_weight, spike_slab_autotune,
-       spike_slab_glm_autotune
+       glm_regpath, glm_autotune, ep_grid, warm_start,
+       EPGridResult, RegPath, AutoTuneResult,
+       GLMSites, ep_glm,
+       spike_slab_glm, spike_slab_autotune, spike_slab_glm_autotune,
+       inclusion_probs, support, slab_weight,
+       TightConstraintLik, add_constraint!, check_constraints, NonEdgeLik,
+       sparse_null_basis, reparameterize, map_moments, map_var,
+       constrained_cov, pseudo_logdet
 end

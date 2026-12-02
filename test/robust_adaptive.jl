@@ -11,7 +11,7 @@ using Distributions: Poisson
 import GaussianEP: _tilted_moments_scalar_diag, _gh_underresolved, _adaptive_fallback_1d
 
 # fine reference for the ladder tests (much finer than the default Nmax)
-_ref1d(lik, y, m, s2) = adaptive_trap_moments_1d(lik, y, m, s2; L=14.0, N0=401, Nmax=102401, tol=1e-12)
+_ref1d(lik, y, m, s2) = GaussianEP.adaptive_trap_moments_1d(lik, y, m, s2; L=14.0, N0=401, Nmax=102401, tol=1e-12)
 _errmom(a, ref) = max(abs(a[1] - ref.lz), abs(a[2] - ref.μ[1]), abs(a[3] - ref.Σ[1,1]))
 
 @testset "robust=:adaptive detector fires on degenerate cavities only" begin
