@@ -123,3 +123,45 @@ end
     at = glm_autotune(X, y, Logit(), 0.01, 10.0; nsteps=3, maxcycles=30, tol=1e-6, batch=8, verbose=false)
     @test isfinite(log_ml(at.G))
 end
+
+@testset "glm_regpath / glm_autotune tau endpoints as kwargs (back-compat with positional)" begin
+    Random.seed!(11)
+    p, n = 4, 50
+    X = randn(p, n)
+    y = rand(n) .< 0.5
+    kw = (nsteps=4, maxcycles=50, tol=1e-8, verbose=false)
+
+    # positional form (original API) still works
+    path_pos = glm_regpath(X, y, Logit(), 0.01, 10.0; kw...)
+    # keyword forms: tau0=/tau1= and tau_range=(τ0, τ1)
+    path_kw  = glm_regpath(X, y, Logit(); tau0=0.01, tau1=10.0, kw...)
+    path_rng = glm_regpath(X, y, Logit(); tau_range=(0.01, 10.0), kw...)
+    # mixed forms (positional τ0 + keyword tau1) are allowed per endpoint
+    path_mix = glm_regpath(X, y, Logit(), 0.01; tau1=10.0, kw...)
+
+    # bit-identical results across all forms (== on every field, not ≈)
+    for f in (:τs, :μs, :sds, :logml, :μavg, :sdavg)
+        @test getfield(path_pos, f) == getfield(path_kw, f)
+        @test getfield(path_pos, f) == getfield(path_rng, f)
+        @test getfield(path_pos, f) == getfield(path_mix, f)
+    end
+    @test path_pos.τs == path_kw.τs
+
+    # glm_autotune accepts the same keyword forms, identical to positional
+    at_pos = glm_autotune(X, y, Logit(), 0.01, 10.0; kw...)
+    at_kw  = glm_autotune(X, y, Logit(); tau0=0.01, tau1=10.0, kw...)
+    at_rng = glm_autotune(X, y, Logit(); tau_range=(0.01, 10.0), kw...)
+    @test at_pos.τ_opt == at_kw.τ_opt == at_rng.τ_opt
+    @test at_pos.path.τs == at_kw.path.τs == at_rng.path.τs
+    @test at_pos.path.logml == at_kw.path.logml == at_rng.path.logml
+
+    # error cases: same endpoint given twice, tau_range mixed with other forms,
+    # or no endpoint at all
+    @test_throws ArgumentError glm_regpath(X, y, Logit(), 0.01, 10.0; tau0=0.01, kw...)
+    @test_throws ArgumentError glm_regpath(X, y, Logit(), 0.01, 10.0; tau_range=(0.01, 10.0), kw...)
+    @test_throws ArgumentError glm_regpath(X, y, Logit(); tau_range=(0.01, 10.0), tau0=0.01, kw...)
+    @test_throws ArgumentError glm_regpath(X, y, Logit(); tau0=0.01, kw...)          # τ1 missing
+    @test_throws ArgumentError glm_regpath(X, y, Logit(); kw...)                       # both missing
+    @test_throws ArgumentError glm_regpath(X, y, Logit(); tau_range=(0.01,), kw...)    # bad pair
+    @test_throws ArgumentError glm_autotune(X, y, Logit(); kw...)
+end

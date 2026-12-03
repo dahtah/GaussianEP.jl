@@ -27,13 +27,19 @@ include("interface.jl")
 # GaussianEP.marginal_variances, GaussianEP.selected_inverse,
 # GaussianEP.cavity_quadratic_moments, GaussianEP.adaptive_trap_moments_1d,
 # GaussianEP.moment_disagreement.
+# The basic finite-difference/SPDE GMRF builders gmrf_model, lgcp_model,
+# lgcp_model_spde and matern_precision_2d are likewise NOT exported: they are
+# minimal toys kept as internals for testing (reachable qualified, e.g.
+# GaussianEP.gmrf_model(Q0, y, lik)); for external use see dedicated GMRF/SPDE
+# packages (see docs/src/api.md). gmrf_1d stays exported as the minimal 1D
+# example used in the docs notebooks.
 export QuadRule, trap_rule,
        ep, fit!, EPModel, EPApprox, Site, log_ml, log_ml_ub, logdensity, converged, se, safe_se, tilted_moments,
        GLik, Logit, PoisLik, PoisLikA, ProbitLik, GaussLik, IsingLik, HardSphere,
        RepulseLik, ConfineLik, LaplaceLik, SpikeSlabLik, BinomialLik,
        set_lik_hyperpar!, lik_hyperpar_names,
        glm_model, ising_model, gas_model, sparse_lm, spike_slab_lm,
-       gmrf_model, gmrf_1d, lgcp_model, lgcp_model_spde, matern_precision_2d,
+       gmrf_1d,
        glm_regpath, glm_autotune, ep_grid, warm_start,
        EPGridResult, RegPath, AutoTuneResult,
        GLMSites, ep_glm,

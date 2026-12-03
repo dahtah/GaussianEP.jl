@@ -362,11 +362,59 @@ struct AutoTuneResult
     path::RegPath
 end
 
+# Resolve the prior-precision range endpoints, given either positionally
+# (τ0, τ1 — the original form) or as keywords (`tau0=`/`tau1=`, or the pair
+# `tau_range=(τ0, τ1)`). Mixing the two forms for the same endpoint is an error.
+function _resolve_tau_endpoint(pos, kw, posname::Symbol, kwname::Symbol)
+    if pos !== nothing && kw !== nothing
+        throw(ArgumentError("prior-precision endpoint given both positionally " *
+                            "($posname) and as keyword ($kwname); use only one form"))
+    elseif pos !== nothing
+        return pos
+    elseif kw !== nothing
+        return kw
+    else
+        throw(ArgumentError("prior-precision endpoint missing: pass it positionally " *
+                            "($posname) or via `$kwname=` / `tau_range=(..., ...)`"))
+    end
+end
+
+function _resolve_tau_range(τ0, τ1, tau0, tau1, tau_range)
+    if tau_range !== nothing
+        (τ0 === nothing && τ1 === nothing && tau0 === nothing && tau1 === nothing) ||
+            throw(ArgumentError("`tau_range` cannot be combined with positional τ0/τ1 " *
+                                "or with `tau0=`/`tau1=` keywords"))
+        length(tau_range) == 2 ||
+            throw(ArgumentError("`tau_range` must be a (τ0, τ1) pair, got $tau_range"))
+        return tau_range[1], tau_range[2]
+    end
+    return _resolve_tau_endpoint(τ0, tau0, :τ0, :tau0),
+           _resolve_tau_endpoint(τ1, tau1, :τ1, :tau1)
+end
+
 """
     glm_regpath(X, y, lik, τ0, τ1; nsteps=10, qr=QuadRule(20), maxcycles=50,
                 tol=1e-8, damp=1.0, stein=false, parallel=false, power=1.0,
                 backend=:dense, batch=0, refresh=1, ess_min=0.0, crit=:rel,
                 verbose=true)
+    glm_regpath(X, y, lik; tau0=τ0, tau1=τ1, nsteps=10, ...)
+    glm_regpath(X, y, lik; tau_range=(τ0, τ1), nsteps=10, ...)
+
+The endpoints τ0, τ1 of the prior-precision range may be passed **positionally**
+(the original form, still fully supported) or as the keywords `tau0=` / `tau1=`,
+or as a pair `tau_range=(τ0, τ1)`. The three forms are equivalent and give
+bit-identical results:
+
+```julia
+path1 = glm_regpath(X, y, Logit(), 0.01, 10.0; nsteps=8)            # positional (original)
+path2 = glm_regpath(X, y, Logit(); tau0=0.01, tau1=10.0, nsteps=8)  # keywords
+path3 = glm_regpath(X, y, Logit(); tau_range=(0.01, 10.0), nsteps=8) # pair
+path1.τs == path2.τs == path3.τs   # true (bit-identical)
+```
+
+Mixing the two forms for the same endpoint (e.g. a positional `τ0` together with
+`tau1=` only for the other end is fine, but positional `τ0` **and** `tau0=` is not)
+throws an `ArgumentError`.
 
 Regularisation path over the prior precision τ ∈ [τ0, τ1] (log-spaced,
 `nsteps` points) for a GLM `glm_model(X, y, lik, τ)` on the new EP core.
@@ -405,11 +453,14 @@ variance) does **not** abort the path: the point is recorded with `NaN`
 continues with the next τ warm-started from the current site parameters.
 When every point converges the results are exactly as before.
 """
-function glm_regpath(X, y, lik, τ0, τ1; nsteps=10, qr=QuadRule(20), maxcycles=50,
+function glm_regpath(X, y, lik, τ0=nothing, τ1=nothing;
+                     tau0=nothing, tau1=nothing, tau_range=nothing,
+                     nsteps=10, qr=QuadRule(20), maxcycles=50,
                      tol=1e-8, damp=1.0, stein::Bool=false, parallel::Bool=false,
                      power::Float64=1.0, backend::Symbol=:dense,
                      batch::Int=0, refresh::Int=1, ess_min::Float64=0.0,
                      crit::Symbol=:rel, verbose::Bool=true)
+    τ0, τ1 = _resolve_tau_range(τ0, τ1, tau0, tau1, tau_range)
     τs = exp.(range(log(τ1), log(τ0), nsteps))   # high-τ end first (see docstring)
     p = size(X, 1)
     μs = zeros(p, nsteps)
@@ -453,17 +504,24 @@ end
 
 """
     glm_autotune(X, y, lik, τ0, τ1; nsteps=10, kwargs...)
+    glm_autotune(X, y, lik; tau0=τ0, tau1=τ1, nsteps=10, kwargs...)
+    glm_autotune(X, y, lik; tau_range=(τ0, τ1), nsteps=10, kwargs...)
 
 Empirical-Bayes selection of the prior precision τ for a GLM on the new EP
 core: runs `glm_regpath` over [τ0, τ1] (traversed from τ1 down to τ0) and
-refits at the τ maximising the EP log marginal likelihood. Returns an
+refits at the τ maximising the EP log marginal likelihood. The endpoints may
+be passed positionally (original form) or via `tau0=`/`tau1=`/`tau_range=`,
+exactly as in [`glm_regpath`](@ref). Returns an
 [`AutoTuneResult`](@ref) struct (exported) with fields `τ_opt`, `G`, `path` —
 `G` the fitted `EPApprox` at `τ_opt` and `path` the full [`RegPath`](@ref)
 (its `τs` in decreasing order). `kwargs` are forwarded to both `glm_regpath`
 and the final `ep` refit (so `batch`, `refresh`, `ess_min`, `crit`, `verbose`,
 `maxcycles`, `tol`, ... are all understood).
 """
-function glm_autotune(X, y, lik, τ0, τ1; nsteps=10, kwargs...)
+function glm_autotune(X, y, lik, τ0=nothing, τ1=nothing;
+                      tau0=nothing, tau1=nothing, tau_range=nothing,
+                      nsteps=10, kwargs...)
+    τ0, τ1 = _resolve_tau_range(τ0, τ1, tau0, tau1, tau_range)
     path = glm_regpath(X, y, lik, τ0, τ1; nsteps=nsteps, kwargs...)
     fin = findall(isfinite, path.logml)          # failed points (#4) are NaN: skip them
     k = isempty(fin) ? 1 : fin[argmax(path.logml[fin])]

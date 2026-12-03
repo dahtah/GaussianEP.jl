@@ -81,7 +81,7 @@ mutable struct EPWorkspace{T}
 end
 
 """
-    EPApprox(M::EPModel; qr=QuadRule(20), stein=false, power=1.0, moments=:quadrature)
+    EPApprox(M::EPModel; qr=QuadRule(20), stein=false, power=1.0, moments=:quadrature, init=:parallel)
 
 EP approximation of an `EPModel`: natural parameters `Q = Q0 + Σᵢ Aᵢ'QᵢAᵢ`,
 `r = r0 + Σᵢ Aᵢ'rᵢ` with per-site precisions `Qi`, plus the Gaussian state
@@ -94,6 +94,22 @@ a full `Q`, `SparseState` for a sparse `Q0`). Constructed empty; run `fit!`
 (`cavity_quadratic_moments`, src/moments.jl: 2nd-order Taylor expansion of the
 log-tilted density at the cavity mean) for the site initialisation (any rank)
 instead of the quadrature moments.
+`init` selects the SITE-INITIALISATION heuristic run once at construction
+(see [`ep`](@ref) for the semantics; `init=:parallel` — the default — is the
+legacy behaviour: one parallel EP step per site at the fixed unit cavity
+`N(0, I)`, bit-identical to previous versions):
+
+- `init=:parallel` — default: per site, the exact tilted moments at the unit
+  cavity (quadrature, or quadratic when `moments=:quadratic`) projected onto
+  the PSD cone;
+- `init=:zero` — `Qi = ri = 0` for every site: start from the bare base
+  measure `N(μ0, Σ0)` and let the first EP cycles build the sites up;
+- `init=:quadratic` — per site, at the unit cavity, `Qi`/`ri` from the local
+  gradient/Hessian of the site log-likelihood at the cavity mean
+  (`cavity_quadratic_moments` applied once at init, any rank): a quasi-Newton
+  starting point, independent of the `moments` mode used in the EP loop.
+  Sites whose log-likelihood is not twice differentiable at the cavity mean
+  (kinks, holes) fall back to a no-op (`Qi = ri = 0`) for that site.
 """
 mutable struct EPApprox{T,M<:EPModel,S<:AbstractEPState}
     model :: M
@@ -323,22 +339,37 @@ _raw_Q_pd(st::CholeskyState) = true   # factor-based: the placeholder shift mask
 # question 8; root cause in pois_stability.md). The unit cavity keeps the init
 # nodes within ±7.6·√d with spacing ~0.7·√d. The init is only a starting
 # point — the EP fixed point is unchanged.
+# Validate the site-init heuristic selector shared by EPApprox / ep / fit!.
+_check_init(init::Symbol) =
+    init in (:parallel, :zero, :quadratic) || throw(ArgumentError(
+        "init must be :parallel (default: one parallel EP step per site at the fixed " *
+        "unit cavity), :zero (Qi = ri = 0 — start from the bare base measure), or " *
+        ":quadratic (per site, at the unit cavity, Qi/ri from the local gradient and " *
+        "Hessian of the site log-likelihood at the cavity mean, i.e. one " *
+        "cavity_quadratic_moments pass at init), got :$init"))
+
 # Allocate the EPApprox shell (state + workspace + empty site parameters)
 # WITHOUT running the site init — used by `warm_start` (src/regpath.jl) to
 # transplant the site parameters of a (converged) approximation onto a new
-# model, e.g. the next point of a hyperparameter grid.
-function _alloc_approx(M::EPModel, ::Type{T}, backend::Symbol) where T
+# model, e.g. the next point of a hyperparameter grid. With init=:zero the
+# site parameters are allocated ZERO-FILLED (the :zero init leaves them at
+# zero and skips the init pass entirely — see _init_sites!).
+function _alloc_approx(M::EPModel, ::Type{T}, backend::Symbol, init::Symbol=:parallel) where T
+    _check_init(init)
     n = nsites(M)
     st = EPState(M.Q0, M.r0; backend=backend)
-    Qi = Vector{Matrix{T}}(undef, n)
-    ri = Vector{Vector{T}}(undef, n)
+    Qi = init === :zero ? [zeros(T, size(s.A, 1), size(s.A, 1)) for s in M.sites] :
+                          Vector{Matrix{T}}(undef, n)
+    ri = init === :zero ? [zeros(T, size(s.A, 1)) for s in M.sites] :
+                          Vector{Vector{T}}(undef, n)
     ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}())
     logZ0 = T(_base_logZ0_val(M.Q0, M.r0))   # cached: log_ml is O(p) (perf_gap.md §7.4); sparse Q0 via CHOLMOD, not densified; PSD-singular Q0 → pseudo-determinant convention (src/intrinsic.jl)
     return EPApprox{T,typeof(M),typeof(st)}(M, st, Qi, ri, zeros(T, n), logZ0, T(Inf), :unfit, ws)
 end
 
-function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature)
-    G = _alloc_approx(M, T, backend)
+function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature, init::Symbol=:parallel)
+    _check_init(init)
+    G = _alloc_approx(M, T, backend, init)
     st = G.state
     # function barrier: inside _init_sites! the state is concretely typed
     # (dispatch on the runtime type), so apply_site!/Σa are static and the
@@ -355,7 +386,7 @@ function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, pow
         freeze!(st)
     end
     q0_pd = _Q0_is_pd(M.Q0)          # computed once, shared with _init_sites! (drop guard)
-    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments, q0_pd)
+    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments, q0_pd; init=init)
     if st isa SparseState
         thaw!(st)                    # folds all init updates in: one refactor
         st.jacobi = false
@@ -413,7 +444,16 @@ function _init_update_dropped!(M::EPModel, i::Int, s::Float64, singular_Q0::Bool
     return nothing
 end
 
-function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature, q0_pd::Union{Bool,Nothing}=nothing) where {ST<:AbstractEPState, T}
+function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature, q0_pd::Union{Bool,Nothing}=nothing; init::Symbol=:parallel) where {ST<:AbstractEPState, T}
+    _check_init(init)
+    # init=:zero — Qi/ri stay zero (allocated zero-filled by _alloc_approx) and
+    # the state stays at the bare base measure; nothing to apply
+    init === :zero && return nothing
+    # init=:quadratic forces the quadratic (local grad/Hessian at the cavity
+    # mean) site moments for THIS init pass, independent of the `moments` mode
+    # used later in the EP loop; init=:parallel keeps the legacy selection
+    # (moments === :quadratic ? quadratic : quadrature) — bit-identical
+    moms = init === :quadratic ? :quadratic : moments
     singular_Q0 = q0_pd === nothing ? !_Q0_is_pd(M.Q0) : !q0_pd   # placeholder regime (singular Q0)
     # constraint sites (TightConstraintLik, src/intrinsic.jl) are initialised
     # FIRST: with a singular Q0 the state holds a pseudo-inverse placeholder, and
@@ -433,7 +473,7 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
             # Qp = pd_inv(Σt) = 1/clamp(σ2,1e-12,Inf), psd_project of the 1×1
             # Qp-Λc = clamp(Qp-1, 0, Inf)) but without per-site small matrices
             # and 1×1 eigen decompositions (perf_alloc.md §2)
-            _, μt, σ2t = moments === :quadratic ?
+            _, μt, σ2t = moms === :quadratic ?
                 _quadratic_moments_scalar(s.lik, s.y, off, one(T), power) :
                 _tilted_moments_scalar(s.lik, s.y, off, one(T), qr, stein, power)
             Qp = 1 / max(σ2t, 1e-12)
@@ -461,7 +501,7 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
         else
             S = Symmetric(Matrix{T}(I, d, d))   # fixed unit cavity in ξ-space ...
             mv = zeros(T, d)                    # ... at m = 0 (η-space mean = off)
-            z, lzt, μt, Σt = moments === :quadratic ?
+            z, lzt, μt, Σt = moms === :quadratic ?
                 cavity_quadratic_moments(s.lik, s.y, mv .+ off, S; power=power) :
                 tilted_moments(s.lik, s.y, mv .+ off, S, qr, stein=stein, power=power)
             Λc = pd_inv(S)
@@ -480,6 +520,48 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
         end
     end
     return nothing
+end
+
+# Re-initialise the site parameters of an EXISTING approximation from scratch:
+# state reset to the base measure (τ·Q0, r0), Qi/ri/logz zeroed, then one
+# _init_sites! pass with the chosen heuristic (same freeze/thaw + PD-guard
+# sequence as the EPApprox constructor). init=:parallel (the default) is a
+# NO-OP — the sites keep the initialisation the constructor applied, so the
+# default fit! is bit-identical to previous versions. Used by
+# `fit!(G; init=:zero)` / `fit!(G; init=:quadratic)`.
+function _reinit_sites!(G::EPApprox; init::Symbol, qr::QuadRule, stein::Bool, power::Float64, moments::Symbol)
+    _check_init(init)
+    init === :parallel && return G
+    M = G.model
+    st = G.state
+    T = eltype(G.logz)
+    reset!(st, st.τ .* M.Q0, M.r0)
+    for i in eachindex(G.Qi)
+        fill!(G.Qi[i], zero(T))
+        fill!(G.ri[i], zero(T))
+    end
+    fill!(G.logz, zero(T))
+    if st isa SparseState
+        sync!(st)
+        st.jacobi = true
+        freeze!(st)
+    end
+    q0_pd = _Q0_is_pd(M.Q0)
+    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments, q0_pd; init=init)
+    if st isa SparseState
+        thaw!(st)                    # folds all init updates in: one refactor
+        st.jacobi = false
+    end
+    if !q0_pd && !_raw_Q_pd(st)
+        throw(ArgumentError(
+            "improper posterior after re-init with init=$(init): Q0 is singular and the sites " *
+            "(incl. constraint sites from add_constraint!) do not pin its null space — " *
+            "Q = Q0 + Σᵢ Aᵢ'QᵢAᵢ is not positive definite."))
+    end
+    sync!(st)
+    G.lastδ = T(Inf)
+    G.status = :unfit
+    return G
 end
 
 # row vector of a rank-1 site: a view for dense A, a SparseVector for sparse A
@@ -940,7 +1022,7 @@ end
     fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0,
          stein=false, parallel=false, power=1.0, resync=10, robust=false,
          robust_tol=1e-6, crit=:rel, refresh=1, ess_min=0.0, batch=0,
-         moments=:quadrature, verbose=true)
+         moments=:quadrature, init=:parallel, verbose=true)
 
 Run expectation propagation on `G` in place until convergence (or
 `maxcycles`), and return `G`. Same keyword semantics as [`ep`](@ref):
@@ -966,14 +1048,23 @@ the cavity mean — site precision `−α·∇²log fᵢ(m)` plus a gradient shi
 quasi-Newton update — instead of the exact tilted moments (rank 1 and
 rank d = 2, 3 alike). Exact on Gaussian
 targets, useful for debugging and as an initialisation (the cached-marginal
-mode is disabled in this mode). Convergence is measured
+mode is disabled in this mode). `init` re-initialises the site parameters of
+`G` BEFORE the loop (see [`ep`](@ref) for the heuristics): `init=:parallel`
+(the default) is a no-op — the sites keep the initialisation the `EPApprox`
+constructor applied, so the default `fit!` is bit-identical to previous
+versions — while `init=:zero` / `init=:quadratic` reset the state to the base
+measure and run one init pass with that heuristic, so `fit!(G; init=X)` on a
+fresh `EPApprox(M)` is equivalent to `ep(M; init=X)`. Convergence is measured
 on both the mean and the site natural parameters. `verbose=true` (default)
 prints a one-line
 convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
 loop; the non-convergence warning is always printed, regardless of
 `verbose`.
 """
-function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
+function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, init::Symbol=:parallel, verbose::Bool=true)
+    # re-init hook (no-op for the default init=:parallel — bit-identical to
+    # previous versions, which never touched the sites in fit!)
+    _reinit_sites!(G; init=init, qr=qr, stein=stein, power=power, moments=moments)
     # function barrier on the concrete state type: ONE dynamic dispatch per
     # fit! call instead of one per site — inside _fit_impl! the state local is
     # statically typed, so the hot path allocates nothing per site
@@ -1390,7 +1481,7 @@ end
 """
     ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0,
        stein=false, parallel=false, power=1.0, resync=10, robust=false,
-       robust_tol=1e-6, crit=:rel, moments=:quadrature)
+       robust_tol=1e-6, crit=:rel, moments=:quadrature, init=:parallel)
 
 Run expectation propagation on `M` until convergence and return the
 `EPApprox`. `damp` ∈ (0,1] damps the site updates, `parallel=true` uses
@@ -1466,13 +1557,35 @@ parallel against the current state and applied serially before the next batch
 Mini-batch converges reliably on GLMs where full Jacobi does not (minibatch.md);
 `refresh`/`ess_min` (cached-marginal mode) apply only to full sweeps
 (`batch = n` / `parallel=true`) and are disabled when `0 < batch < n`.
-`verbose=true` (default) prints a one-line
+`init` selects the SITE-INITIALISATION heuristic run once by the `EPApprox`
+constructor before the loop (INIT_HEURISTICS.md):
+
+- `init=:parallel` (default) — legacy behaviour, bit-identical to previous
+  versions: one parallel EP step per site at the fixed unit cavity `N(0, I)`
+  (exact tilted moments via `qr`, or quadratic moments when
+  `moments=:quadratic`), each site's natural-parameter change projected onto
+  the PSD cone;
+- `init=:zero` — `Qi = ri = 0` for every site: start from the bare base
+  measure and let the first EP cycles build the sites up (useful baseline;
+  note an intrinsic model with singular `Q0` is improper under `:zero` unless
+  constraint sites pin `null(Q0)` — the constructor's PD guard throws);
+- `init=:quadratic` — per site, at the unit cavity, `Qi`/`ri` from the local
+  gradient/Hessian of the site log-likelihood at the cavity mean
+  (`cavity_quadratic_moments` applied once at init, any rank — a quasi-Newton
+  starting point, independent of the `moments` mode used in the loop). Sites
+  whose log-likelihood is not twice differentiable at the cavity mean (kinks,
+  holes) get a no-op (`Qi = ri = 0`) for that site. Often reaches the fixed
+  point in fewer cycles than `:parallel`, and reduces the number of
+  `robust=:adaptive` ladder firings on kinked/wide-cavity sites.
+
+The init is only a starting point — the EP fixed point is unchanged (same
+`log_ml` at convergence, up to roundoff). `verbose=true` (default) prints a one-line
 convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
 loop; `verbose=false` silences it (the non-convergence warning is always
 printed).
 """
-function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true)
-    G = EPApprox(M, qr=qr, stein=stein, power=power, backend=backend, moments=moments)
+function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, init::Symbol=:parallel, verbose::Bool=true)
+    G = EPApprox(M, qr=qr, stein=stein, power=power, backend=backend, moments=moments, init=init)
     fit!(G, qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
 end
 

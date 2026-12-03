@@ -68,6 +68,19 @@ sparse_lm
 spike_slab_lm
 ```
 
+!!! note "Basic SPDE/GMRF builders are internal, not exported"
+    The minimal finite-difference / SPDE model builders
+    `GaussianEP.gmrf_model`, `GaussianEP.lgcp_model`,
+    `GaussianEP.lgcp_model_spde` and `GaussianEP.matern_precision_2d`
+    (and the 1D AR-type helper behind `gmrf_1d`) are **not exported** — they
+    are toys kept as internals for the test suite, still reachable qualified,
+    e.g. `GaussianEP.gmrf_model(Q0, y, lik)`. For external modelling work we
+    recommend fuller GMRF / spatial-statistics packages in the Julia ecosystem
+    (e.g. [GaussianRandomFields.jl](https://github.com/ranocha/GaussianRandomFields.jl)
+    and related SPDE tooling) rather than these in-repo approximations.
+    `gmrf_1d` remains exported as the minimal 1D example used in the
+    "Sparse GMRF backend" notebook (`docs/src/notebooks/gmrf_sparse.md`).
+
 ## Hyperparameter selection
 
 ```@docs
