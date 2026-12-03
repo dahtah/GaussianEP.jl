@@ -15,6 +15,7 @@ include("moments.jl")
 include("state.jl")
 include("takahashi.jl")
 include("ep.jl")
+include("loo.jl")
 include("regpath.jl")
 include("spikeslab.jl")
 include("intrinsic.jl")
@@ -35,6 +36,7 @@ include("interface.jl")
 # example used in the docs notebooks.
 export QuadRule, trap_rule,
        ep, fit!, EPModel, EPApprox, Site, log_ml, log_ml_ub, logdensity, converged, se, safe_se, tilted_moments,
+       loo_logp, loo_elpd, loo_pred, loo_loss, LogLoss, ZeroOneLoss,
        GLik, Logit, PoisLik, PoisLikA, ProbitLik, GaussLik, IsingLik, HardSphere,
        RepulseLik, ConfineLik, LaplaceLik, SpikeSlabLik, BinomialLik,
        set_lik_hyperpar!, lik_hyperpar_names,

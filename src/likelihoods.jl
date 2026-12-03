@@ -123,6 +123,15 @@ _normlogcdf(x) = x < 0 ? log(0.5) + log(erfcx(-x / sqrt(2))) - 0.5 * x^2 :
                           log(0.5 * erfc(-x / sqrt(2)))
 _normlogpdf(x) = -0.5 * x^2 - 0.5 * log(2π)
 
+# log of the Mills ratio φ(x)/Φ(x), cancellation-free as x → -∞: for x < 0,
+# φ(x)/Φ(x) = √(2/π)/erfcx(-x/√2) exactly (the e^{-x²/2} cancels analytically),
+# so no difference of two ~-x²/2 quantities is formed (mirrors the erfcx form
+# of _normlogcdf). Used by the analytic Laplace tilted moments (src/moments.jl).
+function _log_mills_ratio(x::Real)
+    x < 0 && return 0.5*log(2/π) - log(erfcx(-x/sqrt(2)))
+    return _normlogpdf(x) - _normlogcdf(x)
+end
+
 """
     GLik(σ=1.0)
 
@@ -442,10 +451,14 @@ log_dens(c::ConfineLik, η, y) = -c.V(η)
 """
     LaplaceLik(λ)
 
-Laplace (double-exponential) prior factor, normalized:
-`log_dens(LaplaceLik(λ), η, y) = log(λ/2) - λ*abs(η)`. Used in the sparse
-linear model (`sparse_lm`), where the non-Gaussian sites are prior factors
-on the coefficients. The rate can be moved **in place** with
+Laplace (double-exponential) factor, normalized:
+`log_dens(LaplaceLik(λ), η, y) = log(λ/2) - λ*abs(η - c)` with center
+`c = y` when `y` is a real number (Laplace observation likelihood centered at
+`y`) and `c = 0` otherwise (`y = nothing` — the prior-factor use in the sparse
+linear model `sparse_lm`, where the non-Gaussian sites are prior factors on
+the coefficients). Tilted moments are ANALYTIC for any power (fractional EP
+included — `f^α` is again Laplace-shaped), see `src/moments.jl`, so quadrature
+is never called on this likelihood. The rate can be moved **in place** with
 `set_lik_hyperpar!(l, :λ, λ)` (λ > 0 required; see [`set_lik_hyperpar!`](@ref));
 `LaplaceLik` is mutable for that purpose.
 """
@@ -462,7 +475,12 @@ function set_lik_hyperpar!(l::LaplaceLik, name::Symbol, value)
     return l
 end
 
-log_dens(l::LaplaceLik, η, y) = log(l.λ/2) - l.λ*abs(η)
+# center of the Laplace factor: a real observation y is the center; anything
+# else (nothing — the sparse_lm prior factor) means the origin
+_laplace_c(y::Real) = Float64(y)
+_laplace_c(y) = 0.0
+
+log_dens(l::LaplaceLik, η, y) = log(l.λ/2) - l.λ*abs(η - _laplace_c(y))
 
 #Spike-and-slab prior factor f(η) = w δ(η) + (1-w) N(η; 0, τ2): a point mass
 #at 0 (the spike, probability w) plus a Gaussian slab. The factor has no

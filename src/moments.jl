@@ -308,6 +308,52 @@ function _tm1_analytic(l::SpikeSlabLik, y, m1::Real, s2::Real, power::Float64)
     (lz, μ, σ2)
 end
 
+# analytic: Laplace factor f(η) = (λ/2)·exp(-λ|η - c|), c = _laplace_c(y), rank 1.
+# f^α is again Laplace-shaped (rate αλ, constant (λ/2)^α), so the rule holds for
+# ANY power α > 0 (fractional EP included). Split the tilted integral at the
+# kink η = c: with s = √s2, d = m1 - c, λ' = αλ and the standardised kink
+# positions p = (d - λ's2)/s, q = (-d - λ's2)/s, the two sides are the
+# exponentially tilted Gaussians N(m1 ∓ λ's2, s2) truncated at c, with masses
+#   A₊ = exp(λ'²s2/2 - λ'd)·Φ(p),   A₋ = exp(λ'²s2/2 + λ'd)·Φ(q),
+# and, with r₊ = φ(p)/Φ(p), r₋ = φ(q)/Φ(q) the Mills ratios, the moments of
+# u = η - m1 on each side follow from the truncated-normal formulas:
+#   E[u 1₊] = exp(lA₊)·(s·r₊ - λ's2),     E[u 1₋] = exp(lA₋)·(λ's2 - s·r₋)
+#   E[u²1₊] = exp(lA₊)·s2·(1 + λ'²s2 + q·r₊),  E[u²1₋] = exp(lA₋)·s2·(1 + λ'²s2 + p·r₋)
+# Everything is kept in log-space (logaddexp / _normlogcdf, Mills ratio via
+# erfcx in _log_mills_ratio) — stable for large λ'd or λ'²s2/2, mirroring the
+# cancellation-safe style of NonEdgeLik (src/lgm.jl). Returns (lz, μ, σ2).
+function _tm1_analytic(l::LaplaceLik, y, m1::Real, s2::Real, power::Float64)
+    power > 0 || return nothing
+    λ = power * l.λ                      # f^α ∝ Laplace with rate αλ
+    c = _laplace_c(y)
+    s = sqrt(s2)
+    d = m1 - c
+    p = (d - λ*s2)/s
+    q = (-d - λ*s2)/s
+    e = 0.5*λ^2*s2
+    lA₊ = e - λ*d + _normlogcdf(p)
+    lA₋ = e + λ*d + _normlogcdf(q)
+    L = logaddexp(lA₊, lA₋)
+    !(L > -Inf) && return (-Inf, m1, s2)    # degenerate cavity (s2 = 0): no information
+    lz = power*log(l.λ/2) + L
+    a₊ = exp(lA₊ - L); a₋ = exp(lA₋ - L)
+    u1 = 0.0; u2 = 0.0
+    if isfinite(lA₊)
+        r₊ = exp(_log_mills_ratio(p))
+        u1 += a₊*(s*r₊ - λ*s2)
+        u2 += a₊*s2*(1 + λ^2*s2 + q*r₊)
+    end
+    if isfinite(lA₋)
+        r₋ = exp(_log_mills_ratio(q))
+        u1 += a₋*(λ*s2 - s*r₋)
+        u2 += a₋*s2*(1 + λ^2*s2 + p*r₋)
+    end
+    (isfinite(u1) && isfinite(u2)) || return (-Inf, m1, s2)
+    μ = m1 + u1
+    σ2 = max(u2 - u1^2, 1e-14)
+    (lz, μ, σ2)
+end
+
 _tm1_analytic(lik, y, m1, s2, power) = nothing   # → quadrature fallback
 
 # Fixed-node quadrature with exact Gaussian reweighting (augmented-EP scheme,
@@ -469,6 +515,21 @@ function tilted_moments(l::SpikeSlabLik, y, m::AbstractVector, S::AbstractMatrix
     μ = a*μs
     σ2 = max(a*(μs^2 + vs) - μ^2, 1e-14)
     (z=exp(lz), lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1))
+end
+
+# analytic: Laplace factor f(η) = (λ/2)·exp(-λ|η - c|), rank 1, ANY power α > 0
+# (f^α is again Laplace-shaped — closed forms via erf/erfc, see _tm1_analytic
+# above; power ≤ 0 → generic quadrature fallback). sparse_lm builds rank-1
+# Laplace sites only (`A_i = e_i'`), and log_dens(::LaplaceLik, ::AbstractVector)
+# is undefined, so rank-d Laplace sites are not supported — rank > 1 throws.
+function tilted_moments(l::LaplaceLik, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule; stein::Bool=false, power::Float64=1.0)
+    length(m) == 1 || throw(ArgumentError("LaplaceLik sites are rank 1, got rank $(length(m)) (a rank-d Laplace factor would need a vector log_dens, which is not defined)"))
+    a = _tm1_analytic(l, y, m[1], S[1, 1], power)
+    if a !== nothing
+        lz, μ, σ2 = a
+        return (z=exp(lz), lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1))
+    end
+    return _tilted_moments_1d(l, y, m[1], S[1, 1], qr, stein, power)
 end
 
 # analytic: Gaussian likelihood N(y; η, I_d), any rank d. power=α gives moments of f^α.

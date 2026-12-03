@@ -230,8 +230,7 @@ end
     include(joinpath(@__DIR__, "..", "eval", "lgm", "model_lgm.jl"))
     n, d, tau0 = 25, 2, 30.0
     X, A = lgm_graph(n, d; tau=tau0, seed=3)
-    sp = spectral_far_pair(A)
-    M = build_lgm_model(A, d; tau=tau0, fix=(sp.i, sp.j))
+    M = build_lgm_model(A, d; tau=tau0, fix=:spectral)   # d+1 far points pinned at corners
     kw = (robust=:adaptive, maxcycles=300, tol=1e-9, damp=0.8, verbose=false)
     Gs = ep(M; backend=:sparse, kw...)
     Gd = ep(M; backend=:dense, kw...)

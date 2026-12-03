@@ -159,8 +159,7 @@ end
     X, A = lgm_graph(n, d; tau=τ, seed=5)
     st = bfs_stats(A)
     @test st.ncomp == 1
-    sp = spectral_far_pair(A)
-    M = build_lgm_model(A, d; tau=τ, fix=(sp.i, sp.j))
+    M = build_lgm_model(A, d; tau=τ, fix=:spectral)   # d+1 far points pinned at corners
     G = ep(M; backend=:dense, robust=:adaptive, maxcycles=150, tol=1e-8, crit=:rel, verbose=false)
     @test all(isfinite, mean(G))
     Xhat = Matrix(reshape(mean(G), d, n)')

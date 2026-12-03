@@ -84,7 +84,7 @@ The likelihood is set via the third argument of `glm_model`:
 ```{julia}
 G = ep(glm_model(X, y, PoisLik())) #switch to Poisson lik. with mean exp(η)
 ```
-Available likelihoods include `Logit`, `ProbitLik`, `PoisLik`/`PoisLikA(a)`, `BernLik`, `GaussLik`/`GLik`, `IsingLik`, `LaplaceLik`, `SpikeSlabLik`, `RepulseLik`, `ConfineLik`, `HardSphere`. Analytic tilted moments exist for the Gaussian, Ising, spike-and-slab, probit and hard-sphere cases; everything else uses Gauss–Hermite quadrature (`QuadRule(k)`), a trapezoid rule (`trap_rule(L, N)`) for kinked factors, or Stein's lemma (`stein=true`).
+Available likelihoods include `Logit`, `ProbitLik`, `PoisLik`/`PoisLikA(a)`, `BernLik`, `GaussLik`/`GLik`, `IsingLik`, `LaplaceLik`, `SpikeSlabLik`, `RepulseLik`, `ConfineLik`, `HardSphere`. Analytic tilted moments exist for the Gaussian, Ising, spike-and-slab, probit, hard-sphere and Laplace cases; everything else uses Gauss–Hermite quadrature (`QuadRule(k)`), a trapezoid rule (`trap_rule(L, N)`) for kinked factors, or Stein's lemma (`stein=true`).
 
 It is possible to define your own custom likelihood function. For instance, here we define a likelihood that is logistic for some observations and Poisson for others: 
 ```{julia}

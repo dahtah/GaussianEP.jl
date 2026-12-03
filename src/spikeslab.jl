@@ -65,6 +65,69 @@ Indices of the `SpikeSlabLik` sites with PIP > `thresh` (EP support estimate).
 support(G::EPApprox, thresh::Real=0.5) = findall(>(thresh), inclusion_probs(G))
 
 """
+    spurious_inclusion_check(G::EPApprox; ratio=10.0)
+
+Diagnostic for the spurious **"everything included"** fixed point of
+spike-and-slab EP: EP can converge to a fixed point where
+every `SpikeSlabLik` site sits in its slab (posterior inclusion probability
+(PIP) ≈ 1 for all sites) even though the prior says otherwise — on pure-noise
+data with a large slab variance τ2 and a warm start from a small-`w` fit this
+fixed point is self-consistent (each site's cavity is concentrated away from
+0, so its own slab weight is ≈ 1) and typically comes with a garbage
+`log_ml` (e.g. ±1e23 where the sane fixed point has −1057; a fresh fit or
+`robust=:adaptive` at the same `w` lands on the sane one).
+
+The check compares the mean PIP over the `SpikeSlabLik` sites against the
+prior inclusion probability. Note the site field `w` is the **spike**
+probability, so the prior inclusion probability is `1 - w`. Returns a
+NamedTuple `(ratio, mean_posterior_inclusion, prior_w, spurious)`:
+
+- `prior_w` — mean of the sites' `w` (spike probability);
+- `mean_posterior_inclusion` — mean PIP (`slab_weight` at each site's final
+  cavity, as in [`inclusion_probs`](@ref));
+- `ratio` — `mean_posterior_inclusion / (1 - prior_w)`, the mean PIP relative
+  to the prior inclusion probability (`Inf` if `prior_w == 1` and any site is
+  included, `NaN` if a cavity variance is non-positive, e.g. at a diverged
+  fit);
+- `spurious` — `true` when `ratio > ratio` (default threshold 10).
+
+A converged fit with `ratio` very large (mean PIP ≫ prior inclusion) is
+almost surely spurious. Not exported; reachable as
+`GaussianEP.spurious_inclusion_check`. `fit!` prints a warning at convergence
+(`verbose=true`) when this fires — see `_spurious_inclusion_warning!`.
+"""
+function spurious_inclusion_check(G::EPApprox; ratio::Real=10.0)
+    ws = Float64[]
+    pips = Float64[]
+    for (i, s) in enumerate(G.model.sites)
+        if s.lik isa SpikeSlabLik
+            push!(ws, s.lik.w)
+            cv = cavity(G, i, 1.0)
+            s2 = cv.S[1, 1]
+            # a non-PD cavity (diverged fit) makes slab_weight throw
+            # (DomainError in log) — record NaN instead
+            push!(pips, s2 > 0 ? slab_weight(s.lik, cv.m[1] + s.offset, s2) : NaN)
+        end
+    end
+    isempty(ws) && return (ratio=NaN, mean_posterior_inclusion=NaN, prior_w=NaN, spurious=false)
+    prior_w = mean(ws)
+    mpip = mean(pips)
+    π = 1 - prior_w                    # prior inclusion probability
+    r = π > 0 ? mpip / π : (mpip > 0 ? Inf : 0.0)
+    return (ratio=r, mean_posterior_inclusion=mpip, prior_w=prior_w,
+            spurious=Bool(isfinite(r) && r > ratio))
+end
+
+# Print the spurious-inclusion warning at convergence; returns whether it fired.
+function _spurious_inclusion_warning!(G::EPApprox; ratio::Real=10.0)
+    any(s -> s.lik isa SpikeSlabLik, G.model.sites) || return false
+    chk = spurious_inclusion_check(G; ratio=ratio)
+    chk.spurious || return false
+    @warn "EP converged to a likely spurious spike-and-slab fixed point: mean posterior inclusion probability $(round(chk.mean_posterior_inclusion, sigdigits=3)) is $(round(chk.ratio, sigdigits=3))x the prior inclusion probability $(round(1 - chk.prior_w, sigdigits=3)) (prior w=$(chk.prior_w)); log_ml=$(log_ml(G)) is untrustworthy — try a fresh fit, init=:zero, damp<1, robust=:adaptive, or a smaller warm-start step in w"
+    return true
+end
+
+"""
     spike_slab_autotune(X, y; ws, τ2s, σ2=1.0, τ0=1e-8, kwargs...)
 
 Empirical-Bayes hyperparameter selection for the spike-and-slab linear model

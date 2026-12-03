@@ -23,8 +23,11 @@ _errmom(a, ref) = max(abs(a[1] - ref.lz), abs(a[2] - ref.μ[1]), abs(a[3] - ref.
         t = _tilted_moments_scalar_diag(PoisLik(), y, m, s2, qr, false, 1.0)
         @test _gh_underresolved(t[4], t[5], t[6], t[7], 20)
     end
-    # Laplace kink in a wide cavity
-    t = _tilted_moments_scalar_diag(LaplaceLik(2.0), 0.0, 0.0, 1000.0, qr, false, 1.0)
+    # Laplace kink in a wide cavity — via ConfineLik(2|η|), whose log_dens is
+    # bit-identical to LaplaceLik(2.0) (log(2/2)=0) but has NO analytic rule,
+    # so the quadrature path + detector are exercised (LaplaceLik itself is
+    # analytic now and reports NaN diagnostics — checked in laplace_moments.jl)
+    t = _tilted_moments_scalar_diag(ConfineLik(η -> 2.0*abs(η)), 0.0, 0.0, 1000.0, qr, false, 1.0)
     @test _gh_underresolved(t[4], t[5], t[6], t[7], 20)
     # (i-b) near fixed points the detector does NOT fire (converged GLMs,
     # k=20 and k=40 — thresholds tuned so these stay below, eval/probe_detector3.jl)

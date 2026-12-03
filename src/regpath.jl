@@ -538,7 +538,7 @@ end
     warm_start(M::EPModel, G::EPApprox; backend=:auto)
 
 New `EPApprox` for model `M` that reuses the site parameters `Qi, ri` (and
-`logz`) of `G` instead of re-initialising from scratch. `M` must have the same
+`logz`, `logZi`) of `G` instead of re-initialising from scratch. `M` must have the same
 sites as `G.model` (same order, same `Aᵢ, yᵢ, likᵢ`); only the base measure may
 differ — e.g. the next grid point's `Q0(θ)`. The state is rebuilt from
 `Q0 + Σᵢ Aᵢ'QᵢAᵢ` (`rebuild!`), so the transplant is exact.
@@ -555,6 +555,7 @@ function warm_start(M::EPModel, G::EPApprox; backend::Symbol=:auto)
         G2.Qi[i] = copy(G.Qi[i])
         G2.ri[i] = copy(G.ri[i])
         G2.logz[i] = G.logz[i]
+        G2.logZi[i] = G.logZi[i]
     end
     rebuild!(G2)     # state from (τ·Q0, r0) + current site params — exact
     return G2

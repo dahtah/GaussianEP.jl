@@ -110,6 +110,10 @@ legacy behaviour: one parallel EP step per site at the fixed unit cavity
   starting point, independent of the `moments` mode used in the EP loop.
   Sites whose log-likelihood is not twice differentiable at the cavity mean
   (kinks, holes) fall back to a no-op (`Qi = ri = 0`) for that site.
+
+The fields `logz` (per-site EP evidence terms, entering [`log_ml`](@ref)) and
+`logZi` (per-site LOO log normalizers `log Z_i`, entering [`loo_logp`](@ref) —
+src/loo.jl) are refreshed on every site update during `fit!`.
 """
 mutable struct EPApprox{T,M<:EPModel,S<:AbstractEPState}
     model :: M
@@ -118,7 +122,14 @@ mutable struct EPApprox{T,M<:EPModel,S<:AbstractEPState}
                  # concretely instead of dispatching on AbstractEPState
     Qi :: Vector{Matrix{T}}
     ri :: Vector{Vector{T}}
+    # (logz, logZi below: per-site evidence terms and LOO log normalizers)
     logz :: Vector{T}
+    # Per-site LOO log normalizers log Z_i = log ∫ f_i(A_i x + off_i) q_{-i}(x) dx
+    # (the tilted log-normalizer `lzt` against the FULL power=1 cavity), stored
+    # by the sweep paths on every site update alongside logz — see src/loo.jl
+    # (loo_logp / loo_pred / loo_loss). Refreshed each sweep; at the fixed point
+    # they are the fixed-point cavities' log Z_i.
+    logZi :: Vector{T}
     logZ0 :: T    # log partition of the base measure, cached at construction
     lastδ :: T    # final convergence residual of the last fit! call
     status :: Symbol  # :unfit | :converged | :maxcycles | :spurious | :diverged — set by fit!
@@ -364,7 +375,7 @@ function _alloc_approx(M::EPModel, ::Type{T}, backend::Symbol, init::Symbol=:par
                           Vector{Vector{T}}(undef, n)
     ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}())
     logZ0 = T(_base_logZ0_val(M.Q0, M.r0))   # cached: log_ml is O(p) (perf_gap.md §7.4); sparse Q0 via CHOLMOD, not densified; PSD-singular Q0 → pseudo-determinant convention (src/intrinsic.jl)
-    return EPApprox{T,typeof(M),typeof(st)}(M, st, Qi, ri, zeros(T, n), logZ0, T(Inf), :unfit, ws)
+    return EPApprox{T,typeof(M),typeof(st)}(M, st, Qi, ri, zeros(T, n), zeros(T, n), logZ0, T(Inf), :unfit, ws)
 end
 
 function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature, init::Symbol=:parallel)
@@ -541,6 +552,7 @@ function _reinit_sites!(G::EPApprox; init::Symbol, qr::QuadRule, stein::Bool, po
         fill!(G.ri[i], zero(T))
     end
     fill!(G.logz, zero(T))
+    fill!(G.logZi, zero(T))
     if st isa SparseState
         sync!(st)
         st.jacobi = true
@@ -600,6 +612,9 @@ _has_analytic_rule(::SpikeSlabLik, power) = true
 _has_analytic_rule(::GaussLik, power) = true
 _has_analytic_rule(::HardSphere, power) = true
 _has_analytic_rule(::ProbitLik, power) = power == 1.0
+# Laplace: f^α is again Laplace-shaped, so the closed form holds for any α > 0
+# (fractional EP included) — see _tm1_analytic(::LaplaceLik, ...) in moments.jl
+_has_analytic_rule(::LaplaceLik, power) = power > 0
 _has_analytic_rule(lik, power) = false
 
 # normalize the public `robust` keyword to a mode symbol:
@@ -676,6 +691,11 @@ function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float
         lz = lzt1 + _logpart1(Λc1, λc1) - _logpart1(Qp1, rp1)
     end
     isfinite(lz) || (lz = 0.0)
+    # LOO: store the tilted log-normalizer against the FULL (power=1) cavity —
+    # log Z_i = log ∫ f_i(η) q_{-i}(η) dη (src/loo.jl). Under fractional EP the
+    # evidence path above already recomputes lzt1 at the full cavity with the
+    # true factor; store that (the leave-one-out cavity, not the α-shrunk one).
+    G.logZi[i] = power == 1.0 ? lzt : lzt1
     (dQ=dQ, dr=dr, lz=lz)
 end
 
@@ -744,6 +764,7 @@ function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Boo
         Sa = ws.Sa                    # unused by the 6-arg apply in this mode
         if !(sa2 > 0) || !isfinite(sa2)
             G.logz[i] = 0.0
+            G.logZi[i] = -Inf         # no cavity → no LOO normalizer (src/loo.jl)
             return (zero(sa2), zero(sa2), zero(sa2), zero(sa2), zero(sa2))
         end
     else
@@ -760,6 +781,7 @@ function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Boo
         ma = dot(a, st.μ)
         if !(sa2 > 0) || !isfinite(sa2)
             G.logz[i] = 0.0
+            G.logZi[i] = -Inf         # no cavity → no LOO normalizer (src/loo.jl)
             return (zero(sa2), zero(sa2), zero(sa2), zero(sa2), zero(sa2))
         end
     end
@@ -796,6 +818,11 @@ function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Boo
             lzt, μt, σ2t = _tilted_moments_scalar(s.lik, s.y, m1 + off, s2, trap_rule(8.0, 3201), stein, 1.0)
         end
     end
+    # LOO (src/loo.jl): lzt is log Z_i = log ∫ f_i(η) N(η; m1+off, s2) dη — the
+    # tilted normalizer against the FULL cavity (hot path runs at power=1; the
+    # robust modes above already replaced lzt by the best computation when the
+    # detector fired). Store it per site, refreshed on every sweep.
+    G.logZi[i] = lzt
     if use_cache
         # diagnostic only (ess_min > 0): ESS of the SNIS reweighting c/g at the
         # cached marginal — low ESS flags a strong-site / stale-cache regime
@@ -897,6 +924,7 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
         # degenerate quadrature / drifted state: no-op site update (dQ = dr = 0,
         # lz = 0) instead of poisoning Q with garbage natural parameters
         d = size(s.A, 1)
+        G.logZi[i] = lzt           # degenerate LOO normalizer (-Inf/NaN), src/loo.jl
         return (dQ=zeros(d, d), dr=zeros(d), lz=0.0)
     end
     Qp = pd_inv(Symmetric(Σt))
@@ -931,6 +959,10 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
     # (lzt = -Inf) or the safe_log_partition difference cancels catastrophically,
     # don't write -Inf/NaN into logz — fall back to 0 (no-op site update)
     isfinite(lz) || (lz = 0.0)
+    # LOO (src/loo.jl): store the tilted log-normalizer against the FULL
+    # (power=1) cavity — log Z_i (lzt at power=1, or the full-cavity lzt1
+    # recomputed for the evidence term under fractional EP)
+    G.logZi[i] = power == 1.0 ? lzt : lzt1
     (dQ=dQ, dr=dr, lz=lz)
 end
 
@@ -1378,16 +1410,27 @@ function _convergence_δ(crit::Symbol, dμ::AbstractVector, ws::EPWorkspace, δs
     end
 end
 
+# --- slow-cycle progress reporting --------------------------------------------
+# Pure decision helper for progress reporting on very slow runs: returns a
+# one-line message when `t_cycle` reaches `threshold` seconds, `nothing`
+# otherwise. It only decides — no printing — so it can be unit-tested without
+# sleeping; the fit loop prints the message via @info when verbose=true.
+function _maybe_report_cycle_progress(cycle::Int, t_cycle::Real; threshold::Float64=30.0)
+    t_cycle >= threshold || return nothing
+    return "EP cycle $cycle took $(round(t_cycle, digits=1)) s"
+end
+
 # --- the two loops ------------------------------------------------------------
 
 # main loop: sequential (batch=0) or mini-batch (batch>0) sweeps
-function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, crit::Symbol, resync::Int, moments::Symbol=:quadrature)
+function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, crit::Symbol, resync::Int, moments::Symbol=:quadrature, verbose::Bool=false)
     ws = G.ws
     m = copy(st.μ)
     δ = Inf
     ncycles = 0
     n = nsites(G)
     for c in 1:maxcycles
+        t0 = time()
         _pre_sweep!(st, G, ws, avs, false, false, c, resync)
         crit === :rel && _post_sd!(ws.sd, st, c, resync)
         δsite = batch > 0 ?
@@ -1398,6 +1441,10 @@ function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr:
         dμ .= st.μ .- m
         δ = _convergence_δ(crit, dμ, ws, δsite, false)
         ncycles = c
+        if verbose                         # one-line progress on very slow cycles (> 30 s)
+            msg = _maybe_report_cycle_progress(c, time() - t0)
+            msg !== nothing && @info "$msg, δ=$(round(δ, sigdigits=3))"
+        end
         δ < tol && break
         m .= st.μ
     end
@@ -1453,7 +1500,7 @@ function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6
     if use_cache
         δ, ncycles = _fit_cached_loop!(G, st, avs; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, resync=resync)
     else
-        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, resync=resync, moments=moments)
+        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, resync=resync, moments=moments, verbose=verbose)
     end
     if use_cache && !(st isa SparseState)
         _rebuild_state_from_sites!(st, G, avs)   # fold the last sweeps into (Q, r)
@@ -1472,6 +1519,10 @@ function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6
         @info "EP fit: cycles=$ncycles, δ=$(round(G.lastδ, sigdigits=3)), tol=$tol, crit=$crit, mode=$mode, converged=$(δ < tol), status=$(G.status)"
     end
     δ < tol || @info "EP did not reach tolerance (δ=$δ); consider damping or more quadrature nodes"
+    # spike-and-slab spurious "everything included" fixed point: mean posterior
+    # inclusion probability far above the prior inclusion probability 1-w
+    # (spurious_inclusion_check, src/spikeslab.jl) — warn at convergence
+    verbose && δ < tol && _spurious_inclusion_warning!(G)
     if G.status === :spurious
         @warn "EP reached tolerance but the fixed point looks spurious: log_ml=$(log_ml(G)) violates the bound $(log_ml_ub(G.model)) (or has non-finite site evidence) — try robust=:adaptive, damp<1, power<1, or a warm start from a converged point (see ep_grid)"
     end

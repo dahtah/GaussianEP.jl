@@ -31,8 +31,12 @@ end
     @test_throws ArgumentError trap_rule(8.0, 2)
 end
 
-@testset "trap vs Gauss–Hermite on a kinked factor (LaplaceLik)" begin
-    lik = LaplaceLik(3.0)
+@testset "trap vs Gauss–Hermite on a kinked factor" begin
+    # LaplaceLik has an ANALYTIC tilted rule now (test/laplace_moments.jl), so
+    # the quadrature path is exercised on the same kink via ConfineLik(V),
+    # V(η) = 3|η|: identical shape to LaplaceLik(3.0) up to the constant
+    # log(3/2) (which cancels between the rules and the reference below)
+    lik = ConfineLik(η -> 3.0*abs(η))
     y = 0.0
     m, s2 = 0.2, 1.5
     ref = qref_moments(η -> GaussianEP.log_dens(lik, η, y), m, s2)
@@ -85,8 +89,9 @@ end
 
 @testset "moment_disagreement diagnostic" begin
     qr = QuadRule(20)
-    # kinked factor: GH and trapezoid disagree noticeably
-    d_kink = GaussianEP.moment_disagreement(LaplaceLik(3.0), 0.0, 0.2, 1.5, qr)
+    # kinked factor: GH and trapezoid disagree noticeably (ConfineLik(3|η|)
+    # carries the kink without an analytic rule — LaplaceLik is analytic now)
+    d_kink = GaussianEP.moment_disagreement(ConfineLik(η -> 3.0*abs(η)), 0.0, 0.2, 1.5, qr)
     @test d_kink > 1e-4
     # Gaussian factor: both rules are (near-)exact, disagreement ~ 0
     d_gauss = GaussianEP.moment_disagreement(GaussianEP.GLik(), 1.0, 0.2, 1.5, qr)
@@ -94,7 +99,9 @@ end
 end
 
 @testset "adaptive_trap_moments_1d" begin
-    lik = LaplaceLik(3.0)
+    # kinked factor without an analytic rule (LaplaceLik is analytic now):
+    # ConfineLik(3|η|) has the same kink as LaplaceLik(3.0)
+    lik = ConfineLik(η -> 3.0*abs(η))
     y = 0.0
     m, s2 = 0.2, 1.5
     ref = qref_moments(η -> GaussianEP.log_dens(lik, η, y), m, s2)
@@ -112,12 +119,15 @@ end
 end
 
 @testset "ep with a trapezoid rule" begin
-    # product model with Laplace (kinked) sites: trap rule plugs into ep.
-    # Exact per-coordinate reference: p(x) ∝ exp(-τ x²/2) (λ/2) e^{-λ|x|}.
+    # product model with kinked sites: trap rule plugs into ep. LaplaceLik has
+    # an analytic rule now (test/laplace_moments.jl), so the kinked factor is
+    # ConfineLik(λ|η|) — log_dens = -λ|η|, BIT-IDENTICAL to LaplaceLik(2.0)
+    # here since log(λ/2) = log(1) = 0.
+    # Exact per-coordinate reference: p(x) ∝ exp(-τ x²/2) e^{-λ|x|}.
     m = 4
     τ = 1.0
     λ = 2.0
-    lik = LaplaceLik(λ)
+    lik = ConfineLik(η -> λ*abs(η))
     M = EPModel(τ*Matrix(I,m,m), [Site(_row(i,m), 0.0, lik) for i in 1:m])
     Gt = ep(M, qr=trap_rule(8.0, 6401))
     Gg = ep(M, qr=QuadRule(60))
@@ -136,11 +146,14 @@ end
 end
 
 @testset "robust=true auto-switches to trapezoid on flagged cavities" begin
-    # Laplace (kinked) sites: GH(20) under-resolves, robust mode should fix it
+    # kinked sites: GH(20) under-resolves, robust mode should fix it.
+    # ConfineLik(λ|η|) instead of LaplaceLik (analytic rule now — see
+    # test/laplace_moments.jl); with λ = 2 the log_dens is bit-identical to
+    # LaplaceLik(2.0) since log(λ/2) = 0.
     m = 4
     τ = 1.0
     λ = 2.0
-    lik = LaplaceLik(λ)
+    lik = ConfineLik(η -> λ*abs(η))
     M = EPModel(τ*Matrix(I,m,m), [Site(_row(i,m), 0.0, lik) for i in 1:m])
     Gg = ep(M, qr=QuadRule(20))                    # plain GH
     Gr = ep(M, qr=QuadRule(20), robust=true)       # auto-switch when flagged
