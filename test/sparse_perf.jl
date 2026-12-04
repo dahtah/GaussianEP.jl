@@ -227,7 +227,7 @@ end
 
 @testset "sparse_perf #6 end-to-end: small LGM (n=25, d=2) sparse updown == refactor == dense" begin
     include(joinpath(@__DIR__, "..", "eval", "lgm", "utils.jl"))
-    include(joinpath(@__DIR__, "..", "eval", "lgm", "model_lgm.jl"))
+    include(joinpath(@__DIR__, "..", "eval", "lgm", "lgm_model.jl"))
     n, d, tau0 = 25, 2, 30.0
     X, A = lgm_graph(n, d; tau=tau0, seed=3)
     M = build_lgm_model(A, d; tau=tau0, fix=:spectral)   # d+1 far points pinned at corners

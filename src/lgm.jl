@@ -54,7 +54,7 @@ form — generic quadrature as well.
 
 The matching EDGE factor exp(−τ‖η‖²) is Gaussian and is absorbed into the
 prior (`Q0 = 2τ·kron(L_A, I_d)`) by the model builder — see
-`eval/lgm/model_lgm.jl`; its normalization constant `+(d/2)log(π/τ)` per edge
+`eval/lgm/lgm_model.jl`; its normalization constant `+(d/2)log(π/τ)` per edge
 is NOT inside `log_ml` (see the header comment of this file).
 """
 mutable struct NonEdgeLik <: Likelihood
