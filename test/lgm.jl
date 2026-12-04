@@ -113,7 +113,7 @@ end
 @testset "lgm: edge absorption consistency (explicit GLik edge sites vs Q0)" begin
     # small connected graph, d = 1
     n, d, τ = 5, 1, 3.0
-    include(joinpath(@__DIR__, "..", "eval", "lgm", "gen_graph.jl"))
+    include(joinpath(@__DIR__, "..", "eval", "lgm", "utils.jl"))
     include(joinpath(@__DIR__, "..", "eval", "lgm", "model_lgm.jl"))
     X, A = lgm_graph(n, d; tau=τ, seed=2)
     st = bfs_stats(A)
@@ -153,7 +153,7 @@ end
 end
 
 @testset "lgm: tiny end-to-end recovery (n=25, d=2)" begin
-    include(joinpath(@__DIR__, "..", "eval", "lgm", "gen_graph.jl"))
+    include(joinpath(@__DIR__, "..", "eval", "lgm", "utils.jl"))
     include(joinpath(@__DIR__, "..", "eval", "lgm", "model_lgm.jl"))
     n, d, τ = 25, 2, 15.0
     X, A = lgm_graph(n, d; tau=τ, seed=5)

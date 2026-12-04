@@ -21,6 +21,7 @@ include("spikeslab.jl")
 include("intrinsic.jl")
 include("lgm.jl")
 include("interface.jl")
+include("derivs.jl")
 
 # User-facing API only (see PROPOSAL.md). Internal helpers are NOT exported but
 # remain reachable qualified, e.g. GaussianEP.set_Q0!, GaussianEP.rebuild!,
@@ -43,6 +44,7 @@ export QuadRule, trap_rule,
        glm_model, ising_model, gas_model, sparse_lm, spike_slab_lm,
        gmrf_1d,
        glm_regpath, glm_autotune, ep_grid, warm_start,
+       logml_grad, logml_grad_tau, logml_grad_site,
        EPGridResult, RegPath, AutoTuneResult,
        GLMSites, ep_glm,
        spike_slab_glm, spike_slab_autotune, spike_slab_glm_autotune,
