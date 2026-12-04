@@ -189,6 +189,18 @@ end
 # normalize the θs argument of ep_grid(M::HPModel, θs): scalars (single
 # hyperparameter), tuples/vectors, or a matrix whose rows are the points
 function _hp_points(θs, n::Int, names)
+    if θs isa AbstractMatrix && !(eltype(θs) <: Real)
+        # a multi-variable comprehension like [(t, s) for t in ts, s in ss]
+        # produces a matrix OF TUPLES ([i,j] = (tᵢ, sⱼ)) — the rows are NOT
+        # the grid points; catch it with a targeted error instead of the
+        # opaque Float64(::Tuple) MethodError
+        throw(ArgumentError(
+            "ep_grid(::HPModel, ...): a matrix grid must have SCALAR entries " *
+            "(rows = points), got eltype $(eltype(θs)). If you built the grid " *
+            "with a multi-variable comprehension (e.g. [(t, s) for t in ts, s in ss]), " *
+            "the result is indexed [i,j] = (tᵢ, sⱼ) — use nested `for`s and vec() " *
+            "to get a vector of flat points: vec([(t, s) for t in ts for s in ss])"))
+    end
     pts = if θs isa AbstractMatrix
         [Tuple(Float64.(vec(θs[j, :]))) for j in 1:size(θs, 1)]
     else
@@ -215,8 +227,11 @@ equivalent.
 
 `θs`: a vector of flat points (one value per declared hyperparameter, in
 declaration order; scalars when there is a single hyperparameter) or a matrix
-whose ROWS are the points. `strength` (for `order=:strength`) receives the
-flat point as declared. All other `kwargs` (`order`, `backend`, `qr`,
+with SCALAR entries whose rows are the points (a matrix of tuples, as
+produced by a multi-variable comprehension, is rejected with a targeted
+error). In the result, `r.θs` holds the flat points in declaration order
+(not the per-entry components). `strength` (for `order=:strength`) receives
+the flat point as declared. All other `kwargs` (`order`, `backend`, `qr`,
 `fit_kwargs...`) are forwarded to [`ep_grid`](@ref). Bounds are validated at
 every point. NB as with the underlying `ep_grid`: the `:sites` components
 mutate `M.model.sites` in place, so after the sweep they carry the LAST
@@ -269,7 +284,13 @@ function ep_grid(M::HPModel, θs; strength=nothing, kwargs...)
         end
         kwargs = (kwargs..., strength=θc -> strength(flat_of(θc)))
     end
-    return ep_grid(θs2, base, M.model.sites; r0=r0arg, hp=hp, kwargs...)
+    r = ep_grid(θs2, base, M.model.sites; r0=r0arg, hp=hp, kwargs...)
+    # the underlying grid stores the per-entry COMPONENTS ((base...), site...)
+    # tuples in θs; expose the FLAT declared points instead (as passed /
+    # normalized), so r.θs[k] is the point in declaration order — matching the
+    # hand-written ep_grid form
+    return EPGridResult(pts, r.visited, r.logml, r.lastδ, r.status,
+                        r.μs, r.sds, r.tsec, r.paths, r.G)
 end
 
 """
@@ -465,6 +486,16 @@ macro epmodel(args...)
     length(args) >= 2 ||
         error("@epmodel: need at least one hyperparameter declaration and a body, e.g. @epmodel (τ>0) EPModel(τ*Q0, sites)")
     body = args[end]
+    # unwrap a begin-block body: a multi-line / line-broken EPModel(...) call
+    # parses as begin ... end (with LineNumberNodes); keep the single
+    # contained expression so long model expressions can be written over
+    # several lines
+    while body isa Expr && body.head === :block
+        exprs = filter(a -> !(a isa LineNumberNode), body.args)
+        length(exprs) == 1 ||
+            error("@epmodel: body must be EPModel(Q0, sites; kwargs...), got $body")
+        body = exprs[1]
+    end
     decls = collect(Any, args[1:end-1])
     parsed = [_parse_hp_decl(d) for d in decls]
     names = [p[1] for p in parsed]

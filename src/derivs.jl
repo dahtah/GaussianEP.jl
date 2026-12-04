@@ -221,6 +221,15 @@ function dlog_dens_dθ(l::LaplaceLik, name::Symbol, η::Real, y)
     name === :λ || return _dlog_dens_dθ_error(l, name)
     return 1 / l.λ - abs(η - _laplace_c(y))
 end
+# QuantileLik(α, σ): log_dens = log(α(1-α)) − log σ − ρ_α(y-η)/σ, ρ_α(u) = u(α - (u<0))
+#   ∂α = 1/α − 1/(1-α) − (y-η)/σ   (∂α ρ_α(u) = u a.e., the kink is α-independent)
+#   ∂σ = −1/σ + ρ_α(y-η)/σ²
+function dlog_dens_dθ(l::QuantileLik, name::Symbol, η::Real, y::Real)
+    u = y - η
+    name === :α && return 1/l.α - 1/(1-l.α) - u/l.σ
+    name === :σ && return -1/l.σ + _checkloss(u, l.α)/l.σ^2
+    return _dlog_dens_dθ_error(l, name)
+end
 # RepulseLik(β, H; center): log_dens = −β H(‖η − center‖)  →  ∂β = −H(‖η − center‖)
 function dlog_dens_dθ(r::RepulseLik, name::Symbol, η, y)
     name === :β || return _dlog_dens_dθ_error(r, name)
@@ -391,16 +400,26 @@ an analytic closed form (`_site_grad_analytic`: SpikeSlabLik `:w`/`:τ2`,
 HardSphere `:R` boundary term). Pass a finer `qr` (e.g. `trap_rule(8,801)`)
 for kinked factors, matching the `qr` used in the fit.
 
+**Default rule**: `QuadRule(40)` for smooth factors, but
+`trap_rule(8.0, 801)` automatically for KINKED factors
+(`_is_kinked`: `LaplaceLik`, `QuantileLik`) — Gauss–Hermite under-resolves
+the kink in the tilted expectation (rel err ~1e-3-1e-2 with `QuadRule(40)`,
+while the tilted moments themselves stay exact through the analytic rule).
+An explicitly passed `qr` is always honoured as-is.
+
 Sum over sites for a shared likelihood hyperparameter (e.g. all sites of a
 `glm_model` share one `GLik` object, so `sum(logml_grad_site.(Ref(G), 1:nsites, :σ))`),
 or use the keyword form of [`logml_grad`](@ref) which does it for you.
 """
-function logml_grad_site(G::EPApprox, i::Int, name::Symbol; qr::QuadRule=QuadRule(40))
+function logml_grad_site(G::EPApprox, i::Int, name::Symbol; qr=nothing)
     s = G.model.sites[i]
     if !(name === :offset || name ∈ lik_hyperpar_names(typeof(s.lik)))
         throw(ArgumentError("site $i ($(typeof(s.lik))): :$name is not a settable hyperparameter; " *
               "supported: :offset, " * join((":" * string(n) for n in lik_hyperpar_names(typeof(s.lik))), ", ")))
     end
+    # kinked factors (LaplaceLik, QuantileLik): GH nodes under-resolve the
+    # kink in the tilted expectation of ∂θ log f — default to a trapezoid rule
+    qr === nothing && (qr = _is_kinked(s.lik) ? trap_rule(8.0, 801) : QuadRule(40))
     cv = cavity(G, i, 1.0)                    # fixed-point cavity (full site removed)
     m = Vector{Float64}(cv.m) .+ s.offset      # η-space cavity mean (offset shift)
     S = Matrix{Float64}(cv.S)
@@ -421,7 +440,9 @@ that enters through the base measure and/or through site factors:
   [`logml_grad(G, dQ0, dr0)`](@ref); either may be `nothing` = zero);
 - `site` — a `(i, name)` pair or a vector of pairs, summing
   [`logml_grad_site`](@ref) over those sites;
-- `qr` — quadrature rule for the per-site tilted expectations.
+- `qr` — quadrature rule for the per-site tilted expectations. Default
+  `nothing` = per-site smart default (`QuadRule(40)`, but
+  `trap_rule(8.0, 801)` for kinked factors — see [`logml_grad_site`](@ref)).
 
 At the EP fixed point only the explicit θ-dependence survives (Seeger 2005):
 the site-parameter dependence vanishes to first order, so the result equals
@@ -435,7 +456,7 @@ logml_grad(G; site=[(i, :σ) for i in 1:nsites(G)])     # d log_ml/dσ for a sha
 logml_grad(G; dQ0=Q̃0, site=[(i, :σ) for i in 1:nsites(G)])   # both parts at once
 ```
 """
-function logml_grad(G::EPApprox; dQ0=nothing, dr0=nothing, site=nothing, qr::QuadRule=QuadRule(40))
+function logml_grad(G::EPApprox; dQ0=nothing, dr0=nothing, site=nothing, qr=nothing)
     (dQ0 !== nothing || dr0 !== nothing || site !== nothing) ||
         throw(ArgumentError("logml_grad(G): give at least one of dQ0=, dr0=, site="))
     g = 0.0
@@ -506,6 +527,13 @@ function _log_dens_θ(::NonEdgeLik, ::Val{:τ}, θ, η::AbstractVector, y)
     return t > 0 ? log(t) : -Inf
 end
 _log_dens_θ(::LaplaceLik, ::Val{:λ}, θ, η, y) = log(θ/2) - θ*abs(η - _laplace_c(y))
+# QuantileLik: dual-safe log_dens with α or σ replaced by a (possibly Dual) θ
+function _log_dens_θ(l::QuantileLik, ::Val{:α}, θ, η::Real, y::Real)
+    return log(θ*(1-θ)) - log(l.σ) - _checkloss(y - η, θ)/l.σ
+end
+function _log_dens_θ(l::QuantileLik, ::Val{:σ}, θ, η::Real, y::Real)
+    return log(l.α*(1-l.α)) - log(θ) - _checkloss(y - η, l.α)/θ
+end
 function _log_dens_θ(r::RepulseLik, ::Val{:β}, θ, η, y)
     return -θ * r.H(norm(r.center === nothing ? η : η .- r.center))
 end
@@ -589,6 +617,22 @@ function _tm1_analytic_θ(l::LaplaceLik, ::Val{:λ}, θ, y, m1, s2, power)
     (isfinite(u1) && isfinite(u2)) || return (-Inf, m1, s2)
     μ = m1 + u1
     (lz, μ, max(u2 - u1^2, 1e-14))
+end
+# QuantileLik: θ-parameterized analytic rule — the shared piecewise-exponential
+# core (src/moments.jl) with the Dual riding on α or σ (dual-safe as written)
+function _tm1_analytic_θ(l::QuantileLik, ::Val{:α}, θ, y::Real, m1, s2, power)
+    power > 0 || return nothing
+    λL = power * θ / l.σ
+    λR = power * (1 - θ) / l.σ
+    lc = power * log(θ*(1-θ) / l.σ)
+    _tm1_piecewise_exp(λL, λR, lc, y, m1, s2)
+end
+function _tm1_analytic_θ(l::QuantileLik, ::Val{:σ}, θ, y::Real, m1, s2, power)
+    power > 0 || return nothing
+    λL = power * l.α / θ
+    λR = power * (1 - l.α) / θ
+    lc = power * log(l.α*(1-l.α) / θ)
+    _tm1_piecewise_exp(λL, λR, lc, y, m1, s2)
 end
 # NonEdgeLik rank-1: the rank-d analytic rule with dual τ (src/lgm.jl,
 # _noneedge_analytic_τ — exact at power = 1, else quadrature fallback)

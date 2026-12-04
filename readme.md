@@ -84,9 +84,9 @@ The likelihood is set via the third argument of `glm_model`:
 ```{julia}
 G = ep(glm_model(X, y, PoisLik())) #switch to Poisson lik. with mean exp(η)
 ```
-Available likelihoods include `Logit`, `ProbitLik`, `PoisLik`/`PoisLikA(a)`, `BernLik`, `GaussLik`/`GLik`, `IsingLik`, `LaplaceLik`, `SpikeSlabLik`, `RepulseLik`, `ConfineLik`, `HardSphere`. Analytic tilted moments exist for the Gaussian, Ising, spike-and-slab, probit, hard-sphere and Laplace cases; everything else uses Gauss–Hermite quadrature (`QuadRule(k)`), a trapezoid rule (`trap_rule(L, N)`) for kinked factors, or Stein's lemma (`stein=true`).
+Available likelihoods include `Logit`, `ProbitLik`, `PoisLik`/`PoisLikA(a)`, `BernLik`, `GaussLik`/`GLik`, `IsingLik`, `LaplaceLik`, `QuantileLik(α, σ)` (asymmetric-Laplace, for quantile regression), `SpikeSlabLik`, `RepulseLik`, `ConfineLik`, `HardSphere`. Analytic tilted moments exist for the Gaussian, Ising, spike-and-slab, probit, hard-sphere, Laplace and asymmetric-Laplace cases; everything else uses Gauss–Hermite quadrature (`QuadRule(k)`), a trapezoid rule (`trap_rule(L, N)`) for kinked factors, or Stein's lemma (`stein=true`).
 
-It is possible to define your own custom likelihood function. For instance, here we define a likelihood that is logistic for some observations and Poisson for others: 
+It is possible to define your own custom likelihood function — see the "Extension guide: custom likelihoods" in the API docs (`docs/src/api.md`) for the full ladder (quadrature-only → settable hyperparameters → analytic tilted moments → log-ml gradients). For instance, here we define a likelihood that is logistic for some observations and Poisson for others: 
 ```{julia}
 struct MixedLik{L1,L2} <: GaussianEP.Likelihood
     lik1 :: L1

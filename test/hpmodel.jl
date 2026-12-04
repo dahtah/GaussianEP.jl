@@ -232,3 +232,38 @@ end
     set_hp!(M, :σ, 1.2)
     @test M.values == [1.0, 1.2] && M.model.sites[1].lik.σ == 1.2
 end
+
+@testset "@epmodel/ep_grid QoL: begin-block body, matrix-of-tuples grid, flat θs" begin
+    Random.seed!(3)
+    p, n = 3, 12
+    X = randn(p, n)
+    y = X' * randn(p) .+ 0.2randn(n)
+    sites = glm_model(X, y, GLik(0.5), 1.0).sites
+    # (1) a multi-line / begin-block body is unwrapped by the macro (a
+    # line-broken EPModel(...) call parses as begin ... end)
+    Mb = @epmodel (τ: 0.1 > 0) (σ: 0.5 > 0) begin
+        EPModel(τ * Matrix{Float64}(I, p, p),
+                [Site(s.A, s.y, GLik(σ)) for s in sites])
+    end
+    @test Mb.names == [:τ, :σ] && Mb.values == [0.1, 0.5]
+    # (2) a matrix grid whose entries are TUPLES (as produced by a
+    # multi-variable comprehension, [i,j] = (tᵢ, sⱼ) — rows are NOT points)
+    # is rejected with a targeted ArgumentError, not an opaque MethodError
+    θs = [(t, s) for t in (1.0, 0.1), s in (0.5, 2.0)]
+    @test θs isa AbstractMatrix && !(eltype(θs) <: Real)
+    @test_throws ArgumentError ep_grid(Mb, θs; backend=:dense, maxcycles=50,
+                                       tol=1e-8, verbose=false)
+    # the same grid, vec()'d into flat points, works
+    r = ep_grid(Mb, vec(θs); backend=:dense, qr=QuadRule(20), maxcycles=100,
+                tol=1e-10, verbose=false)
+    @test all(==(:converged), r.status)
+    # (3) the result's θs holds the FLAT declared points (declaration order),
+    # not the per-entry components
+    @test r.θs == vec(θs)
+    @test Tuple(r.θs[argmax(r.logml)]) == vec(θs)[argmax(r.logml)]
+    # scalar-entry matrix (rows = points) still supported
+    θmat = reduce(vcat, permutedims.(collect.(vec(θs))))
+    rm = ep_grid(Mb, θmat; backend=:dense, qr=QuadRule(20), maxcycles=100,
+                 tol=1e-10, verbose=false)
+    @test rm.logml == r.logml && rm.θs == [Tuple(θmat[j, :]) for j in 1:size(θmat, 1)]
+end

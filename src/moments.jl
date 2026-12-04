@@ -56,7 +56,22 @@ end
 # tuple, cf. the rank-1 `_tm1_scalar_d` / `*_diag` pattern). Used by
 # robust=:adaptive on rank-2/3 sites (see `_gh_underresolved_d`).
 function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule, stein::Bool, power::Float64) where {d}
-    d <= 3 || throw(ArgumentError("tensor quadrature supports rank ≤ 3, got rank $d; provide an analytic moment rule for this likelihood"))
+    # tensor product: k^d nodes — cost explodes with d, and the robust
+    # machinery is only tuned for rank ≤ 3. Rank 4 (pairwise-factor models,
+    # e.g. the atom-measure/deconvolution model in eval/) is allowed with a
+    # node budget; an explicit SPARSE grid (smolyak_rule(level, d),
+    # qr.grid !== nothing) is allowed at ANY rank (the sparse path below is
+    # dimension-generic).
+    if qr.grid === nothing
+        k1 = length(qr.x)
+        if d > 4 || (d > 3 && k1^d > 50_000)
+            throw(ArgumentError(
+                "tensor quadrature: rank $d with a $(k1)-node 1-D rule means " *
+                "$(k1^d) nodes per site update (cap: rank 4, ≤ 50k nodes); use " *
+                "a smaller 1-D rule, a sparse grid (smolyak_rule(level, d), " *
+                "forwarded as qr=...) or an analytic moment rule for this likelihood"))
+        end
+    end
     if !all(isfinite, S) || !all(isfinite, m)
         # state drifted to NaN (aggressive updates on non-log-concave targets):
         # signal degenerate quadrature — site_update turns lz=-Inf into a no-op
@@ -64,12 +79,27 @@ function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatri
                 ess=0.0, amax=1.0, reff=Inf, grange=Inf)
     end
     # clamp the cavity covariance to the PD cone if needed (a drifted state can
-    # hand us a non-PD S; better an approximate cavity than a crash)
-    L = try
-        cholesky(Symmetric(S)).L
+    # hand us a non-PD S; better an approximate cavity than a crash). The
+    # eigen-clamped fallback can itself fail on an EXTREME state (finite
+    # entries but roundoff at huge scale keeps the reconstruction non-PD) —
+    # then signal "no information" (lz = -Inf → the site update is a no-op)
+    # instead of crashing the whole fit.
+    local L
+    ok_cav = try
+        L = cholesky(Symmetric(S)).L
+        true
     catch
-        F = eigen(Symmetric(S))
-        cholesky(Symmetric(F.vectors * Diagonal(clamp.(F.values, 1e-12, Inf)) * F.vectors')).L
+        L = try
+            F = eigen(Symmetric(S))
+            cholesky(Symmetric(F.vectors * Diagonal(clamp.(F.values, 1e-12, Inf)) * F.vectors')).L
+        catch
+            nothing
+        end
+        L !== nothing
+    end
+    if !ok_cav
+        return (z=0.0, lz=-Inf, μ=copy(m), Σ=Symmetric(Matrix{Float64}(I, d, d)),
+                ess=0.0, amax=1.0, reff=Inf, grange=Inf)
     end
     # qr.grid === nothing: full tensor product of the 1-D rule (x, w).
     # qr.grid !== nothing (smolyak_rule(level, d)): explicit d×npts sparse
@@ -362,6 +392,70 @@ end
 
 _tm1_analytic(lik, y, m1, s2, power) = nothing   # → quadrature fallback
 
+# ── piecewise-exponential tilted moments (shared core) ──
+# Tilted moments of a rank-1 cavity N(m1, s2) against a piecewise-exponential
+# factor with a kink at η = c:
+#   f(η) ∝ exp(lc) · exp(+λL·(η-c))  for η < c,   exp(-λR·(η-c))  for η ≥ c
+# (λL, λR > 0 the two slopes, lc a log-constant). Splitting at the kink, each
+# side is an exponent-shifted Gaussian truncated at c — the exact same
+# construction as the LaplaceLik rule above, with DIFFERENT slopes on the two
+# sides (Laplace: λL = λR = λ). Used by QuantileLik (asymmetric Laplace /
+# quantile regression). Dual-safe arithmetic (ForwardDiff Duals can ride on
+# λL/λR/lc — the θ-parameterized rules in derivs.jl reuse this core).
+# With d = m1 - c, s = √s2, standardised kink positions
+#   zL = (-d - λL·s2)/s (left),  zR = (d - λR·s2)/s (right),
+# the side masses are
+#   lAL = λL·d + λL²·s2/2 + logΦ(zL),   lAR = -λR·d + λR²·s2/2 + logΦ(zR),
+# and with Mills ratios rL = φ(zL)/Φ(zL), rR = φ(zR)/Φ(zR):
+#   E[u·1L] = aL·(λL·s2 - s·rL),        E[u·1R] = aR·(s·rR - λR·s2)
+#   E[u²·1L] = aL·(λL²s2² + s2 + s·rL·(d - λL·s2))
+#   E[u²·1R] = aR·(λR²s2² + s2 - s·rR·(d + λR·s2))
+# with u = η - m1, aL/aR the normalised side weights. Everything log-space
+# (logaddexp, _normlogcdf, erfcx Mills ratios) as in the LaplaceLik rule.
+# Returns (lz, μ, σ2); degenerate cavities (s2 → 0, or non-finite moments)
+# return (-Inf, m1, s2) = "no information".
+function _tm1_piecewise_exp(λL, λR, lc, c::Real, m1::Real, s2::Real)
+    s = sqrt(s2)
+    d = m1 - c
+    zL = (-d - λL*s2)/s
+    zR = (d - λR*s2)/s
+    lAL = λL*d + λL*λL*s2/2 + _normlogcdf(zL)
+    lAR = -λR*d + λR*λR*s2/2 + _normlogcdf(zR)
+    L = logaddexp(lAL, lAR)
+    !(L > -Inf) && return (-Inf, m1, s2)     # degenerate cavity: no information
+    lz = lc + L
+    aL = exp(lAL - L); aR = exp(lAR - L)
+    u1 = 0.0; u2 = 0.0
+    if isfinite(lAL)
+        rL = exp(_log_mills_ratio(zL))
+        u1 += aL*(λL*s2 - s*rL)
+        u2 += aL*(λL*λL*s2*s2 + s2 + s*rL*(d - λL*s2))
+    end
+    if isfinite(lAR)
+        rR = exp(_log_mills_ratio(zR))
+        u1 += aR*(s*rR - λR*s2)
+        u2 += aR*(λR*λR*s2*s2 + s2 - s*rR*(d + λR*s2))
+    end
+    (isfinite(u1) && isfinite(u2)) || return (-Inf, m1, s2)
+    μ = m1 + u1
+    σ2 = max(u2 - u1*u1, 1e-14)
+    (lz, μ, σ2)
+end
+
+# analytic: asymmetric-Laplace (quantile-regression) factor, rank 1, ANY
+# power p > 0. f(η) = (α(1-α)/σ)·exp(-ρ_α(y-η)/σ) is piecewise exponential
+# in η with kink at c = y: left slope α/σ, right slope (1-α)/σ (f^p: slopes
+# p·α/σ, p·(1-α)/σ, log-constant p·log(α(1-α)/σ)) — the QuantileLik instance
+# of the shared _tm1_piecewise_exp core. At α = 1/2 it reduces to the
+# LaplaceLik rule with λ = 1/(2σ).
+function _tm1_analytic(l::QuantileLik, y::Real, m1::Real, s2::Real, power::Float64)
+    power > 0 || return nothing
+    λL = power * l.α / l.σ
+    λR = power * (1 - l.α) / l.σ
+    lc = power * log(l.α * (1 - l.α) / l.σ)
+    _tm1_piecewise_exp(λL, λR, lc, y, m1, s2)
+end
+
 # Fixed-node quadrature with exact Gaussian reweighting (augmented-EP scheme,
 # see status.md / sparse_backends.md): the nodes are placed once at the
 # reference marginal g = N(m_g, s_g) and each sweep reweights by
@@ -530,6 +624,20 @@ end
 # is undefined, so rank-d Laplace sites are not supported — rank > 1 throws.
 function tilted_moments(l::LaplaceLik, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule; stein::Bool=false, power::Float64=1.0)
     length(m) == 1 || throw(ArgumentError("LaplaceLik sites are rank 1, got rank $(length(m)) (a rank-d Laplace factor would need a vector log_dens, which is not defined)"))
+    a = _tm1_analytic(l, y, m[1], S[1, 1], power)
+    if a !== nothing
+        lz, μ, σ2 = a
+        return (z=exp(lz), lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1))
+    end
+    return _tilted_moments_1d(l, y, m[1], S[1, 1], qr, stein, power)
+end
+
+# analytic: asymmetric-Laplace (quantile-regression) factor, rank 1, any
+# power p > 0 (f^p is again piecewise exponential — see _tm1_analytic above).
+# Quantile-regression sites are rank 1 (A_i = x_i' or e_i'); a rank-d
+# asymmetric-Laplace factor is not supported (no vector log_dens).
+function tilted_moments(l::QuantileLik, y::Real, m::AbstractVector, S::AbstractMatrix, qr::QuadRule; stein::Bool=false, power::Float64=1.0)
+    length(m) == 1 || throw(ArgumentError("QuantileLik sites are rank 1, got rank $(length(m)) (a rank-d asymmetric-Laplace factor would need a vector log_dens, which is not defined)"))
     a = _tm1_analytic(l, y, m[1], S[1, 1], power)
     if a !== nothing
         lz, μ, σ2 = a

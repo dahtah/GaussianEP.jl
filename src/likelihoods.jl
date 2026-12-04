@@ -482,6 +482,65 @@ _laplace_c(y) = 0.0
 
 log_dens(l::LaplaceLik, η, y) = log(l.λ/2) - l.λ*abs(η - _laplace_c(y))
 
+# ── QuantileLik: asymmetric-Laplace ("tilted-Laplace") likelihood for ──
+# quantile regression (Koenker & Bassett; the "usual" Bayesian quantile
+# regression likelihood, e.g. Yu & Moyeed 2001). The check loss
+#   ρ_α(u) = u*(α - (u < 0))
+# gives the density p(y|η) = (α(1-α)/σ)·exp(-ρ_α(y-η)/σ) in y, whose mode —
+# and α-quantile — is η: a model with QuantileLik(α, σ) sites targets
+# q_α(y|x) = f(x). As a factor in η it is piecewise exponential with a kink
+# at η = y (left slope α/σ, right slope (1-α)/σ), so it has an ANALYTIC
+# tilted-moments rule (moments.jl, _tm1_piecewise_exp — same split-at-kink
+# construction as LaplaceLik) and quadrature is never called on it.
+"""
+    QuantileLik(α, σ=1.0)
+
+Asymmetric-Laplace likelihood for quantile regression:
+`log_dens(l, η, y) = log(α(1-α)) - log(σ) - ρ_α(y-η)/σ` with the check loss
+`ρ_α(u) = u*(α - (u<0))`. The α-quantile of `y` given the linear predictor
+`η` is `η`, whatever `σ` — so sites with this likelihood model the
+conditional α-quantile of the response. `α ∈ (0,1)` is the quantile level
+(fixed by the user — it defines the target, not a tuned hyperparameter),
+`σ > 0` is the scale of the residual asymmetric-Laplace density and can be
+moved in place with `set_lik_hyperpar!(l, :σ, σ)` (also `:α`), e.g. for
+`ep_grid` sweeps over (σ, prior) that maximise the EP log marginal
+likelihood. `QuantileLik` is mutable for that purpose.
+"""
+mutable struct QuantileLik <: Likelihood
+    α :: Float64   # quantile level, 0 < α < 1
+    σ :: Float64   # scale of the asymmetric Laplace, σ > 0
+    function QuantileLik(α::Real, σ::Real)
+        0 < α < 1 || throw(ArgumentError("QuantileLik: α must be in (0,1), got $α"))
+        σ > 0 || throw(ArgumentError("QuantileLik: σ must be positive, got $σ"))
+        new(Float64(α), Float64(σ))
+    end
+end
+QuantileLik(α::Real) = QuantileLik(α, 1.0)
+
+lik_hyperpar_names(::Type{<:QuantileLik}) = (:α, :σ)
+function set_lik_hyperpar!(l::QuantileLik, name::Symbol, value)
+    if name === :α
+        α = _as_float(value, "QuantileLik", :α)
+        0 < α < 1 || throw(ArgumentError("QuantileLik: α must be in (0,1), got $α"))
+        l.α = α
+    elseif name === :σ
+        σ = _as_float(value, "QuantileLik", :σ)
+        σ > 0 || throw(ArgumentError("QuantileLik: σ must be positive, got $σ"))
+        l.σ = σ
+    else
+        _unknown_lik_hyperpar(l, name)
+    end
+    return l
+end
+
+# check loss ρ_α(u) = αu for u ≥ 0, (1-α)(-u) for u < 0 (dual-safe: only the
+# branch test is non-smooth, at u = 0 — a measure-zero set for the tilted
+# integrals, and the θ-parameterized rules in derivs.jl thread Duals through)
+_checkloss(u::Real, α::Real) = u * (α - (u < 0))
+
+log_dens(l::QuantileLik, η::Real, y::Real) =
+    log(l.α*(1-l.α)) - log(l.σ) - _checkloss(y - η, l.α)/l.σ
+
 #Spike-and-slab prior factor f(η) = w δ(η) + (1-w) N(η; 0, τ2): a point mass
 #at 0 (the spike, probability w) plus a Gaussian slab. The factor has no
 #density w.r.t. Lebesgue measure, so log_dens below is only the continuous
@@ -543,4 +602,16 @@ _is_pmf(::BernLik) = true
 _is_pmf(::IsingLik) = true
 _is_pmf(::HardSphere) = true
 _is_pmf(::BinomialLik) = true
+
+# ── kinked-factor trait ──
+# `_is_kinked(lik)` is true when the site factor exp(log_dens) has a kink
+# (piecewise-defined, non-smooth) in η. The ANALYTIC tilted-moment rules
+# handle the kink exactly, but any QUADRATURE over the tilted density
+# (e.g. the tilted expectation of ∂θ log f in logml_grad_site, src/derivs.jl)
+# needs trapezoid nodes: Gauss–Hermite under-resolves the kink (rel err
+# ~1e-3-1e-2 with QuadRule(40..60)). logml_grad_site switches its default
+# rule on this trait.
+_is_kinked(::LaplaceLik) = true
+_is_kinked(::QuantileLik) = true
+_is_kinked(::Likelihood) = false
 _is_pmf(::Likelihood) = false

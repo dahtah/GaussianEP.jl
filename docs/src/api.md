@@ -42,9 +42,74 @@ GaussLik
 RepulseLik
 ConfineLik
 LaplaceLik
+QuantileLik
 SpikeSlabLik
 BinomialLik
 ```
+
+## Extension guide: custom likelihoods
+
+A likelihood is any subtype of `GaussianEP.Likelihood`. What you must (and
+may) define, in increasing order of effort:
+
+**Required.**
+- `GaussianEP.log_dens(lik, η, y)` — the log factor, `η` the linear
+  predictor `A*x + offset` (a scalar for rank-1 sites, a `Vector` for
+  rank-`d` sites), `y` the observation attached to the site. Everything
+  else (tilted moments by quadrature, EP sweeps, LOO, log density) is
+  generic over this. Smooth factors: `QuadRule(k)` is fine. **Kinked**
+  factors (piecewise-defined in `η`, e.g. Laplace-type): Gauss–Hermite
+  under-resolves the kink — fit with `trap_rule(L, N)`, `robust=true`
+  or `robust=:adaptive`, or add an analytic rule (below).
+
+**Optional — in-place hyperparameters** (let `ep_grid`/`@epmodel` sweeps
+move a parameter without rebuilding the model):
+- `GaussianEP.lik_hyperpar_names(::Type{<:MyLik})` → tuple of symbols, and
+- `GaussianEP.set_lik_hyperpar!(l::MyLik, name::Symbol, value)` — validate
+  and mutate in place, return `l`.
+Mutable struct, `Float64` fields. The site-level name `:offset` is generic
+and always available. In `@epmodel`, declared names are matched to site
+likelihoods implicitly through `lik_hyperpar_names`.
+
+**Optional — analytic tilted moments** (exact, no quadrature; worth it for
+kinked or sharply informative factors). Three pieces, all dispatched on
+your type:
+- `GaussianEP._tm1_analytic(l::MyLik, y, m1::Real, s2::Real, power::Float64)`
+  — rank-1 rule: moments of `f(η)^power · N(η; m1, s2)`, return the tuple
+  `(lz, μ, σ2)` (a *tuple*, not a scalar — differentiate components
+  individually if you need Duals through it) or `nothing` to fall back to
+  quadrature (e.g. for `power ≤ 0`). All existing rules are log-space
+  (`logaddexp`, `_normlogcdf`, erfcx Mills ratios) for stability.
+- `GaussianEP.tilted_moments(l::MyLik, y, m::AbstractVector,
+  S::AbstractMatrix, qr::QuadRule; stein, power)` — vector entry point;
+  typically assert rank 1, call `_tm1_analytic`, and fall back to
+  `_tilted_moments_1d`.
+- `GaussianEP._has_analytic_rule(l::MyLik, power)` in `src/ep.jl` — gate
+  the robust-machinery checks (they do not apply to exact rules).
+
+**Optional — log-marginal-likelihood gradients** (`logml_grad`,
+`logml_grad_site`; all in `src/derivs.jl`):
+- `GaussianEP.dlog_dens_dθ(l::MyLik, name::Symbol, η, y)` — analytic
+  `∂θ log_dens`. Without it, a generic ForwardDiff-through-reconstruction
+  fallback is used, which requires a positional constructor that accepts
+  `Real` (Dual) values.
+- `GaussianEP._log_dens_θ(l::MyLik, ::Val{name}, θ, η, y)` — dual-safe
+  `log_dens` with the hyperparameter replaced by a free scalar `θ`
+  (likelihood fields are `Float64`, so Duals cannot ride the struct).
+- `GaussianEP._tm1_analytic_θ(l::MyLik, ::Val{name}, θ, y, m1, s2, power)`
+  — optional θ-parameterized analytic moment rule (else the Dual falls
+  through to quadrature via `_log_dens_θ`).
+
+**Optional — traits:**
+- `GaussianEP._is_kinked(::MyLik)` — kinked factors get a trapezoid-rule
+  default in `logml_grad_site` (Gauss–Hermite would silently under-resolve
+  the tilted expectation).
+- `GaussianEP._is_pmf(::MyLik)` — true only for fully normalized pmfs in
+  the observation, enabling the spurious-fixed-point bound `log_ml ≤ 0`.
+
+Reference implementations: `LaplaceLik` and `QuantileLik` (kinked, analytic
+rank-1 rules + gradients), `SpikeSlabLik` (non-density mixture, analytic
+rule + distributional site gradient), `GLik` (smooth, analytic rank-d).
 
 ## Likelihood and site hyperparameters
 

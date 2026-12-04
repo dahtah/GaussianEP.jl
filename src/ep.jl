@@ -615,6 +615,8 @@ _has_analytic_rule(::ProbitLik, power) = power == 1.0
 # Laplace: f^α is again Laplace-shaped, so the closed form holds for any α > 0
 # (fractional EP included) — see _tm1_analytic(::LaplaceLik, ...) in moments.jl
 _has_analytic_rule(::LaplaceLik, power) = power > 0
+# QuantileLik: f^α is again piecewise exponential (asymmetric Laplace)
+_has_analytic_rule(::QuantileLik, power) = power > 0
 _has_analytic_rule(lik, power) = false
 
 # normalize the public `robust` keyword to a mode symbol:

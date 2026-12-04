@@ -23,6 +23,20 @@ GaussianEP.log_dens(o::OffsetLik, η, y) = GaussianEP.log_dens(o.lik, η .+ o.of
     @test s.A == A && s.y == 1.0 && s.lik isa PoisLik
 end
 
+@testset "set_lik_hyperpar! on a Site returns the Site" begin
+    # both the :offset path and the forwarded likelihood path return the SITE
+    # (docstring contract "-> s") — the forwarded path used to return the
+    # likelihood object instead, breaking chained use
+    A = reshape([1.0 2.0], 1, 2)
+    s = Site(A, 1.0, GLik(0.5), 0.3)
+    @test set_lik_hyperpar!(s, :offset, 0.9) === s
+    @test s.offset == 0.9
+    @test set_lik_hyperpar!(s, :σ, 2.0) === s          # forwarded to s.lik...
+    @test s.lik.σ == 2.0                               # ...but applied in place
+    @test_throws ArgumentError set_lik_hyperpar!(s, :σ, -1.0)
+    @test_throws ArgumentError set_lik_hyperpar!(s, :bogus, 1.0)
+end
+
 @testset "offset shift is exact at the moment level" begin
     lik, y = PoisLik(), 3.0
     m, s2, off = 0.4, 0.9, 0.8

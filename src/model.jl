@@ -53,7 +53,8 @@ function set_lik_hyperpar!(s::Site, name::Symbol, value)
         s.offset = Float64(value)
         return s
     end
-    return set_lik_hyperpar!(s.lik, name, value)
+    set_lik_hyperpar!(s.lik, name, value)   # forwards; returns the likelihood
+    return s                               # ...but the SITE is returned (doc: "-> s")
 end
 
 function Base.show(io::IO, s::Site{d}) where d
