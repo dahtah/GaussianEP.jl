@@ -99,13 +99,20 @@ _is_pmf(::NonEdgeLik) = true
 # ---------------------------------------------------------------------------
 # Analytic rank-d tilted moments (difference of Gaussians, cancellation-safe).
 # Returns (lz, μ, Σ) or `nothing` → generic quadrature fallback.
+# The core `_noneedge_analytic_τ(τ, m, S)` is eltype-GENERIC (ForwardDiff-dual
+# safe: cholesky/logdet/inv/\ all work on Dual matrices) so that per-site
+# autodiff derivatives (src/derivs.jl: site_moment_grad) can flow through the
+# same analytic rule the EP loop uses; on the Float64 hot path
+# `Matrix(S)`/`Vector(m)` are the same copies as `Matrix{Float64}(S)`/... and
+# the results are bit-identical.
 # ---------------------------------------------------------------------------
-function _noneedge_analytic(l::NonEdgeLik, m::AbstractVector, S::AbstractMatrix)
+_noneedge_analytic(l::NonEdgeLik, m::AbstractVector, S::AbstractMatrix) =
+    _noneedge_analytic_τ(l.tau, m, S)
+function _noneedge_analytic_τ(τ, m::AbstractVector, S::AbstractMatrix)
     d = length(m)
-    τ = l.tau
-    Sm = Symmetric(Matrix{Float64}(S))
-    mv = Vector{Float64}(m)
-    A = Symmetric(Matrix{Float64}(I, d, d) .+ (2τ) .* Matrix{Float64}(Sm))  # I + 2τS (PD)
+    Sm = Symmetric(Matrix(S))
+    mv = Vector(m)
+    A = Symmetric(Matrix(I, d, d) .+ (2τ) .* Matrix(Sm))                   # I + 2τS (PD)
     logw = -0.5 * logdet(A) - τ * dot(mv, A \ mv)
     Z = -expm1(logw)                       # = 1 − w, cancellation-safe
     # Z tiny (w → 1, cavity concentrated near 0 with large τS): the tilted
@@ -114,12 +121,12 @@ function _noneedge_analytic(l::NonEdgeLik, m::AbstractVector, S::AbstractMatrix)
     (isfinite(Z) && Z > 1e-8) || return nothing
     w = exp(logw)
     Si = inv(Sm)
-    Sigma_g = inv(Symmetric(Si .+ (2τ) .* Matrix{Float64}(I, d, d)))        # (S⁻¹+2τI)⁻¹
+    Sigma_g = inv(Symmetric(Si .+ (2τ) .* Matrix(I, d, d)))                # (S⁻¹+2τI)⁻¹
     mu_g = Sigma_g * (Si * mv)
     G2 = mu_g * mu_g' .+ Sigma_g                                           # E_g[ηη']
     lz = log(Z)
     E1 = (mv .- mu_g .+ Z .* mu_g) ./ Z                                    # = (m − w μ_g)/Z
-    E2 = (mv * mv' .+ Matrix{Float64}(Sm) .- G2 .+ Z .* G2) ./ Z            # = (mm'+S − w G2)/Z
+    E2 = (mv * mv' .+ Matrix(Sm) .- G2 .+ Z .* G2) ./ Z                     # = (mm'+S − w G2)/Z
     return (lz, E1, E2 .- E1 * E1')
 end
 

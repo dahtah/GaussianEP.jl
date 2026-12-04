@@ -74,13 +74,19 @@ function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatri
     # qr.grid === nothing: full tensor product of the 1-D rule (x, w).
     # qr.grid !== nothing (smolyak_rule(level, d)): explicit d×npts sparse
     # grid with signed weights — handled with a signed log-sum-exp below.
+    # RT = working eltype: Float64 on the EP hot path (identical code), but
+    # ForwardDiff Dual when called under autodiff (src/derivs.jl
+    # site_moment_grad) — cholesky/logsumexp/logaddexp and small-matrix
+    # cholesky/logdet/inv/\ are all Dual-safe, so the accumulators are typed
+    # with the promoted eltype instead of hardcoded Float64.
+    RT = promote_type(eltype(m), eltype(S), Float64)
     sgn = qr.grid === nothing ? nothing : sign.(qr.w)
-    gmax = -Inf; gmin = Inf
+    gmax = convert(RT, -Inf); gmin = convert(RT, Inf)
     if qr.grid === nothing
         k = length(qr.x)
         npts = k^d
-        lw = Vector{Float64}(undef, npts)
-        ηs = Vector{Vector{Float64}}(undef, npts)
+        lw = Vector{RT}(undef, npts)
+        ηs = Vector{Vector{RT}}(undef, npts)
         for (n, I) in enumerate(CartesianIndices(ntuple(_ -> 1:k, d)))
             z = [qr.x[I[j]] for j in 1:d]
             η = m + L*z
@@ -95,8 +101,8 @@ function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatri
         Z = qr.grid
         size(Z, 1) == d || throw(ArgumentError("quadrature grid has $(size(Z,1)) rows but the site has rank $d"))
         npts = size(Z, 2)
-        lw = Vector{Float64}(undef, npts)
-        ηs = Vector{Vector{Float64}}(undef, npts)
+        lw = Vector{RT}(undef, npts)
+        ηs = Vector{Vector{RT}}(undef, npts)
         for n in 1:npts
             η = m + L*view(Z, :, n)
             ηs[n] = η
@@ -109,11 +115,11 @@ function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatri
         # quadrature sum is non-positive (possible with Smolyak's negative
         # weights on hard factors) treat as degenerate → cavity moments below
         lse = logsumexp(lw)
-        s = 0.0
+        s = convert(RT, 0.0)
         @inbounds for n in 1:npts
             s += sign(qr.w[n]) * exp(lw[n] - lse)
         end
-        lz = s > 0.0 ? lse + log(s) : -Inf
+        lz = s > 0.0 ? lse + log(s) : convert(RT, -Inf)
     end
     grange = gmax - gmin
     if !isfinite(lz)
@@ -124,7 +130,7 @@ function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatri
                 ess=0.0, amax=1.0, reff=Inf, grange=grange)
     end
     # one-pass statistics on the unsigned node weights uₙ = exp(lwₙ − lz)
-    sa = 0.0; umax = 0.0; geffmin = Inf
+    sa = convert(RT, 0.0); umax = convert(RT, 0.0); geffmin = convert(RT, Inf)
     @inbounds for n in 1:npts
         u = exp(lw[n] - lz)
         u > umax && (umax = u)
@@ -141,11 +147,11 @@ function _tilted_quad_diag(::Val{d}, lik, y, m::AbstractVector, S::AbstractMatri
         return (z=exp(lz), lz=lz, μ=copy(m), Σ=Symmetric(S),
                 ess=ess, amax=umax, reff=reff, grange=grange)
     end
-    μ = zeros(d)
+    μ = zeros(RT, d)
     for n in 1:length(ηs)
         μ .+= a[n] * ηs[n]
     end
-    Σ = zeros(d, d)
+    Σ = zeros(RT, d, d)
     for n in 1:length(ηs)
         δ = ηs[n] .- μ
         Σ .+= a[n] * (δ * δ')

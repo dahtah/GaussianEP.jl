@@ -452,3 +452,306 @@ function logml_grad(G::EPApprox; dQ0=nothing, dr0=nothing, site=nothing, qr::Qua
     end
     return g
 end
+
+# ===========================================================================
+# Per-site AUTODIFF derivatives of the TILTED MOMENTS — site_moment_grad /
+# site_moment_grad_θ. These are the per-site building blocks of the IFT
+# site-parameter derivatives dq/dθ = −(∂H/∂q)⁻¹∂H/∂θ at the EP fixed point
+# (H_i(q;θ) = dQ_i(q;θ) − q_i = 0, all sites at the common state; the chain
+# rule through the cavity/state is analytic — see eval/site_param_derivs2.jl
+# and SITE_PARAM_DERIVS2.md). On their own they give d(site moments)/dθ with
+# NO Jacobian solve — one ForwardDiff evaluation per site — useful for
+# hyperparameter sensitivity / autotune / warm-start diagnostics.
+#
+# Dual-safety: the rank-1 scalar moment path (_tm1_scalar_d) and all analytic
+# rank-1 rules (_tm1_analytic: GLik, IsingLik, ProbitLik, HardSphere,
+# SpikeSlabLik, LaplaceLik, TightConstraintLik) are ForwardDiff-dual safe as
+# written (logaddexp/logsumexp/log1pexp/expm1/erfc/erfcx/tanh all have Dual
+# rules; verified in eval/probe_dual.jl). Two paths needed eltype-generic
+# fixes: the rank-d quadrature accumulators (_tilted_quad_diag now promotes
+# the eltype instead of hardcoding Float64 — bit-identical on the Float64 hot
+# path) and the NonEdgeLik analytic rule (_noneedge_analytic_τ in src/lgm.jl,
+# eltype-generic, τ parameterized — bit-identical on the hot path).
+#
+# A likelihood hyperparameter θ cannot be carried as a Dual in the likelihood
+# struct (fields are Float64), so the HyperLik wrapper below parameterizes
+# log_dens (and the analytic tilted rules) in θ directly; the EXISTING
+# dispatchers then run unchanged with the Dual threaded through.
+# ===========================================================================
+
+# wrapper likelihood carrying a (possibly Dual) hyperparameter value
+struct HyperLik{L<:Likelihood} <: Likelihood
+    lik :: L
+    name :: Symbol
+    θ :: Any
+end
+
+# dual-safe log_dens wrt a scalar hyperparameter θ (Val(name)), per built-in
+# likelihood — mirrors log_dens with the field replaced by θ
+_log_dens_θ(lik, name::Val, θ, η, y) = throw(ArgumentError(
+    "_log_dens_θ: no dual-safe rule for $(typeof(lik)) :$(name) — define one " *
+    "(or GaussianEP.dlog_dens_dθ-style analytic rule) for this likelihood"))
+_log_dens_θ(::GLik, ::Val{:σ}, θ, η, y) = -.5*((η - y)/θ)^2 - log(θ) - .5*log(2π)
+_log_dens_θ(l::TightConstraintLik, n::Val{:σ}, θ, η::Real, y::Real) = _log_dens_θ(GLik(1.0), n, θ, η, y)
+function _log_dens_θ(l::TightConstraintLik, n::Val{:σ}, θ, η::AbstractVector, y::AbstractVector)
+    return -.5*sum(abs2, (η .- y)/θ) - length(η)*(log(θ) + .5*log(2π))
+end
+_log_dens_θ(::PoisLikA, ::Val{:a}, θ, η, y) = y*(η + log(θ)) - θ*exp(η) - lgamma(1.0 + y)
+function _log_dens_θ(::NonEdgeLik, ::Val{:τ}, θ, η::Real, y)
+    t = -expm1(-θ*η^2)
+    return t > 0 ? log(t) : -Inf
+end
+function _log_dens_θ(::NonEdgeLik, ::Val{:τ}, θ, η::AbstractVector, y)
+    t = -expm1(-θ*dot(η, η))
+    return t > 0 ? log(t) : -Inf
+end
+_log_dens_θ(::LaplaceLik, ::Val{:λ}, θ, η, y) = log(θ/2) - θ*abs(η - _laplace_c(y))
+function _log_dens_θ(r::RepulseLik, ::Val{:β}, θ, η, y)
+    return -θ * r.H(norm(r.center === nothing ? η : η .- r.center))
+end
+_log_dens_θ(l::SpikeSlabLik, ::Val{:w}, θ, η, y) = log1p(-θ) - .5*(η^2/l.τ2 + log(2π*l.τ2))
+_log_dens_θ(l::SpikeSlabLik, ::Val{:τ2}, θ, η, y) = log1p(-l.w) - .5*(η^2/θ + log(2π*θ))
+_log_dens_θ(::HardSphere, ::Val{:R}, θ, η, y) = abs(η) <= θ ? 0.0 : -Inf
+
+# current value of a settable hyperparameter (NonEdgeLik's field is `tau`,
+# the public name is :τ)
+_lik_hyperpar_val(l::NonEdgeLik, ::Val{:τ}) = l.tau
+_lik_hyperpar_val(lik, name::Val{s}) where {s} = s ∈ fieldnames(typeof(lik)) ? getfield(lik, s) :
+    throw(ArgumentError("$(typeof(lik)): no field for hyperparameter :$s"))
+
+# θ-parameterized analytic rank-1 tilted rules (mirror src/moments.jl with
+# the hyperparameter as a free scalar — dual-safe arithmetic only)
+_tm1_analytic_θ(lik, name::Val, θ, y, m1, s2, power) = nothing    # → quadrature with _log_dens_θ
+function _tm1_analytic_θ(::GLik, ::Val{:σ}, θ, y, m1, s2, power)
+    α = power
+    a = α / θ^2
+    Λ = 1/s2 + a
+    μ = (m1/s2 + a*y)/Λ
+    σ2 = 1/Λ
+    lz = -.5*α*(log(2π) + 2*log(θ)) + .5*log(2π/a) - .5*(y-m1)^2/(s2+1/a) - .5*log(2π*(s2+1/a))
+    (lz, μ, σ2)
+end
+_tm1_analytic_θ(l::TightConstraintLik, n::Val{:σ}, θ, y::Real, m1, s2, power) =
+    _tm1_analytic_θ(GLik(1.0), n, θ, y, m1, s2, power)
+function _tm1_analytic_θ(l::SpikeSlabLik, ::Val{:w}, θ, y, m1, s2, power)
+    α = power
+    τ2 = l.τ2/α
+    lspike = log(θ) - .5*(m1^2/s2 + log(2π*s2))
+    lslab = log1p(-θ) - .5*(m1^2/(s2+τ2) + log(2π*(s2+τ2)))
+    lz = logaddexp(lspike, lslab)
+    a = exp(lslab - lz)
+    μs = m1*τ2/(τ2+s2); vs = τ2*s2/(τ2+s2)
+    (lz, a*μs, max(a*(μs^2 + vs) - (a*μs)^2, 1e-14))
+end
+function _tm1_analytic_θ(l::SpikeSlabLik, ::Val{:τ2}, θ, y, m1, s2, power)
+    α = power
+    τ2 = θ/α
+    lspike = log(l.w) - .5*(m1^2/s2 + log(2π*s2))
+    lslab = log1p(-l.w) - .5*(m1^2/(s2+τ2) + log(2π*(s2+τ2)))
+    lz = logaddexp(lspike, lslab)
+    a = exp(lslab - lz)
+    μs = m1*τ2/(τ2+s2); vs = τ2*s2/(τ2+s2)
+    (lz, a*μs, max(a*(μs^2 + vs) - (a*μs)^2, 1e-14))
+end
+function _tm1_analytic_θ(h::HardSphere, ::Val{:R}, θ, y, m1, s2, power)
+    s = sqrt(s2); R = θ
+    a = (-R - m1)/s; b = (R - m1)/s
+    Z = _normcdf(b) - _normcdf(a)
+    !(Z > 0) && return (-Inf, m1, s2)
+    φa = exp(_normlogpdf(a)); φb = exp(_normlogpdf(b))
+    lz = log(Z)
+    μ = m1 + s*(φa - φb)/Z
+    σ2 = max(s2*(1 + (a*φa - b*φb)/Z - ((φa - φb)/Z)^2), 1e-14)
+    (lz, μ, σ2)
+end
+function _tm1_analytic_θ(l::LaplaceLik, ::Val{:λ}, θ, y, m1, s2, power)
+    power > 0 || return nothing
+    λ = power * θ
+    c = _laplace_c(y)
+    s = sqrt(s2); d = m1 - c
+    p = (d - λ*s2)/s; q = (-d - λ*s2)/s
+    e = 0.5*λ^2*s2
+    lA₊ = e - λ*d + _normlogcdf(p)
+    lA₋ = e + λ*d + _normlogcdf(q)
+    L = logaddexp(lA₊, lA₋)
+    !(L > -Inf) && return (-Inf, m1, s2)
+    lz = power*log(θ/2) + L
+    a₊ = exp(lA₊ - L); a₋ = exp(lA₋ - L)
+    u1 = 0.0; u2 = 0.0
+    if isfinite(lA₊)
+        r₊ = exp(_log_mills_ratio(p))
+        u1 += a₊*(s*r₊ - λ*s2); u2 += a₊*s2*(1 + λ^2*s2 + q*r₊)
+    end
+    if isfinite(lA₋)
+        r₋ = exp(_log_mills_ratio(q))
+        u1 += a₋*(λ*s2 - s*r₋); u2 += a₋*s2*(1 + λ^2*s2 + p*r₋)
+    end
+    (isfinite(u1) && isfinite(u2)) || return (-Inf, m1, s2)
+    μ = m1 + u1
+    (lz, μ, max(u2 - u1^2, 1e-14))
+end
+# NonEdgeLik rank-1: the rank-d analytic rule with dual τ (src/lgm.jl,
+# _noneedge_analytic_τ — exact at power = 1, else quadrature fallback)
+function _tm1_analytic_θ(l::NonEdgeLik, ::Val{:τ}, θ, y, m1, s2, power)
+    power == 1.0 || return nothing
+    a = _noneedge_analytic_τ(θ, [m1], reshape([s2], 1, 1))
+    a === nothing && return nothing
+    return (a[1], a[2][1], a[3][1, 1])
+end
+
+# HyperLik dispatch into the EXISTING moment machinery with the Dual θ
+log_dens(w::HyperLik, η, y) = _log_dens_θ(w.lik, Val(w.name), w.θ, η, y)
+_tm1_analytic(w::HyperLik, y, m1, s2, power) = _tm1_analytic_θ(w.lik, Val(w.name), w.θ, y, m1, s2, power)
+# rank-d NonEdgeLik: use the τ-parameterized analytic rule when available
+function tilted_moments(w::HyperLik{<:NonEdgeLik}, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule; stein::Bool=false, power::Float64=1.0)
+    if power == 1.0 && w.name === :τ
+        a = _noneedge_analytic_τ(w.θ, m, S)
+        a !== nothing && return (z=exp(a[1]), lz=a[1], μ=a[2], Σ=a[3])
+    end
+    return _tilted_quad(Val(length(m)), w, y, m, S, qr, stein, power)
+end
+
+# ∂(mc, Sc)/∂θ through the SITE REMOVAL, given ∂(m0, S0)/∂θ of the marginal
+# (m0, S0) = (Aᵢμ, AᵢΣAᵢ') at fixed site params: Λc = S0⁻¹ − Qi, λc = S0⁻¹m0 − ri,
+# Sc = Λc⁻¹, mc = Sc λc. Assumes power = 1 and Λc PD (no t-shrink).
+function _cavity_dθ(m0, S0, dm0, dS0, Qi, ri)
+    if length(m0) == 1
+        s = S0[1, 1]; m = m0[1]
+        Λc = 1/s - Qi[1, 1]
+        Λc > 0 || throw(ArgumentError("_cavity_dθ: cavity precision Λc ≤ 0 (t-shrink active) — needs power=1 at a valid cavity"))
+        λc = m/s - ri[1]; Sc = 1/Λc
+        ds = dS0[1, 1]; dm = dm0[1]
+        dSc = ds/(s^2*Λc^2)
+        dmc = (λc/(s^2*Λc^2) - Sc*m/s^2)*ds + (Sc/s)*dm
+        return ([dmc], reshape([dSc], 1, 1))
+    end
+    Sm = Symmetric(Matrix{Float64}(S0)); Si = inv(Sm)
+    Λc = Symmetric(Si - Matrix{Float64}(Qi))
+    isposdef(Λc) || throw(ArgumentError("_cavity_dθ: cavity precision not PD (t-shrink active) — needs power=1 at a valid cavity"))
+    λc = Si*m0 - Vector{Float64}(ri)
+    Sc = inv(Λc)
+    dΛc = -Si * Matrix{Float64}(dS0) * Si
+    dSc = Sc * (-dΛc) * Sc          # ∂Sc = −Sc ∂Λc Sc, ∂Λc = −Si dS0 Si
+    dλc = -Si*Matrix{Float64}(dS0)*Si*m0 + Si*Vector{Float64}(dm0)
+    dmc = dSc*λc + Sc*dλc
+    return (Vector{Float64}(dmc), Matrix{Float64}(dSc))
+end
+
+# dual-capable tilted-moment triple, using the SAME dispatch as the EP loop
+# (analytic rule when available, else quadrature) but through the internal
+# dual-safe entry points (the public rank-1 `tilted_moments`→_tilted_moments_1d
+# carries a Float64 return annotation for the hot path, so rank 1 goes through
+# _tilted_moments_scalar directly)
+function _tm_dual(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix, qr::QuadRule, power::Float64)
+    d = length(m)
+    if d == 1
+        lz, μ, σ2 = _tilted_moments_scalar(lik, y, m[1], S[1, 1], qr, false, power)
+        return (lz=lz, μ=[μ], Σ=reshape([σ2], 1, 1))
+    end
+    t = tilted_moments(lik, y, m, S, qr; stein=false, power=power)
+    return (lz=t.lz, μ=collect(t.μ), Σ=Matrix(t.Σ))
+end
+
+"""
+    site_moment_grad(G::EPApprox, i::Int; qr=QuadRule(30), power=1.0,
+                     dQ0=nothing, dr0=nothing) -> (J, lz, μ, Σ, dθ)
+
+Per-site AUTODIFF (ForwardDiff) derivative of the tilted moments of site `i`
+at its current cavity `N(m, S)` (η-space: the cavity mean is shifted by the
+site offset, `m = cavity(G,i,power).m .+ offset`): `J` is the Jacobian
+`∂(lz, vec μ, vec Σ)/∂(m, vec S)` — rows `[lz; vec(μ); vec(Σ)]`, columns
+`[m; vec(S)]` — computed by ONE ForwardDiff jacobian through the SAME
+tilted-moment code the EP loop uses (analytic rule when available, else
+log-space quadrature; all dual-safe). `(lz, μ, Σ)` are the tilted moments
+at that cavity.
+
+If `dQ0`/`dr0` are given (derivatives of the EFFECTIVE base natural
+parameters `(G.state.τ * G.model.Q0, G.model.r0)` wrt a base hyperparameter
+θ), `dθ = J * ∂(m, vec S)/∂θ` is also returned — the TOTAL derivative of the
+site moments wrt θ AT FIXED site params q (transplant sensitivity, no solve):
+`∂Σ/∂θ = −Σ dQ0 Σ`, `∂μ/∂θ = −Σ dQ0 μ + Σ dr0` give the marginal derivatives
+`∂(Aᵢμ, AᵢΣAᵢ')/∂θ`, chained through the site removal
+(`Λc = S⁻¹−Qi`, `Sc = Λc⁻¹`, `mc = Sc(S⁻¹m−ri)`) to `∂(m, S)/∂θ` of the cavity
+(`power=1`, Λc PD assumed). (`cov(G.state)` is materialized — O(p²) memory; on
+the sparse backend that is the documented O(p³)-class cost.)
+
+Unexported helper — the per-site building block of the IFT site-parameter
+derivatives `dq/dθ` (SITE_PARAM_DERIVS2.md, eval/site_param_derivs2.jl), and
+useful on its own for hyperparameter sensitivity of the tilted moments
+(autotune / warm-start diagnostics, no Jacobian solve). Validated against
+finite differences to ~1e-9 (test/site_moment_derivs.jl).
+"""
+function site_moment_grad(G::EPApprox, i::Int; qr::QuadRule=QuadRule(30), power::Float64=1.0,
+                          dQ0=nothing, dr0=nothing)
+    s = G.model.sites[i]
+    cv = cavity(G, i, power)
+    d = length(cv.m)
+    m = Vector{Float64}(cv.m) .+ s.offset
+    S = Matrix{Float64}(cv.S)
+    c0 = [vec(m); vec(S)]
+    f(c) = begin
+        t = _tm_dual(s.lik, s.y, c[1:d], reshape(c[d+1:end], d, d), qr, power)
+        [t.lz; vec(t.μ); vec(t.Σ)]
+    end
+    J = ForwardDiff.jacobian(f, c0)
+    t0 = f(c0)
+    dθ = nothing
+    if dQ0 !== nothing || dr0 !== nothing
+        power == 1.0 || throw(ArgumentError("site_moment_grad: dQ0/dr0 need power=1 (t=1 cavity)"))
+        st = G.state
+        p = dim(G)
+        Σ = Matrix{Float64}(cov(st)); μ = Vector{Float64}(mean(st))
+        dQ0e = dQ0 === nothing ? zeros(p, p) : Matrix{Float64}(dQ0)
+        dr0v = dr0 === nothing ? zeros(p) : Vector{Float64}(dr0)
+        dΣ = -Σ * dQ0e * Σ
+        dμ = -Σ * dQ0e * μ + Σ * dr0v
+        A = s.A isa AbstractSparseMatrix ? Matrix(s.A) : Matrix{Float64}(s.A)
+        # marginal (m0, S0) = (Aμ, AΣA') and its θ-derivative at fixed q ...
+        m0 = A * μ; S0 = Symmetric(A * Σ * A')
+        dm0 = A * dμ; dS0 = A * dΣ * A'
+        # ... chained through the site removal to ∂(mc, Sc)/∂θ (J's arguments)
+        dmc, dSc = _cavity_dθ(m0, Matrix(S0), dm0, dS0, G.Qi[i], G.ri[i])
+        dθ = J * [vec(dmc); vec(dSc)]
+    end
+    return (J=J, lz=t0[1], μ=t0[2:d+1], Σ=reshape(t0[d+2:end], d, d), dθ=dθ)
+end
+
+"""
+    site_moment_grad_θ(G::EPApprox, i::Int, name::Symbol; θ=nothing,
+                       qr=QuadRule(30), power=1.0) -> g
+
+`∂(lz, μ, Σ)/∂θ` of site `i`'s tilted moments wrt a **likelihood/site
+hyperparameter** `name` (names via `lik_hyperpar_names`, plus `:offset` at
+the site level), AT THE CURRENT cavity (the cavity does not depend on a
+likelihood hyperparameter at fixed site params q): one ForwardDiff derivative
+through the dual-safe hyperparameter-parameterized `log_dens` / analytic
+tilted rules (the `HyperLik` wrapper above — the likelihood struct fields are
+Float64 so the Dual is carried by the wrapper, not the struct). `θ` defaults
+to the current value of the hyperparameter. For `:offset` (a scalar broadcast
+over the η components) `g = J[:, 1:d] * ones(d)` = the mean-column block of
+the cavity Jacobian. Returns the vector `[∂lz/∂θ; vec(∂μ/∂θ); vec(∂Σ/∂θ)]`.
+
+Unexported; validated against finite differences to ~1e-9
+(test/site_moment_derivs.jl).
+"""
+function site_moment_grad_θ(G::EPApprox, i::Int, name::Symbol; θ=nothing,
+                            qr::QuadRule=QuadRule(30), power::Float64=1.0)
+    s = G.model.sites[i]
+    if name === :offset
+        r = site_moment_grad(G, i; qr=qr, power=power)
+        d = length(r.μ)
+        return r.J[:, 1:d] * ones(d)
+    end
+    name ∈ lik_hyperpar_names(typeof(s.lik)) || throw(ArgumentError(
+        "site $i ($(typeof(s.lik))): :$name is not a settable hyperparameter; " *
+        "supported: " * join((":" * string(n) for n in lik_hyperpar_names(typeof(s.lik))), ", ")))
+    θv = θ === nothing ? Float64(_lik_hyperpar_val(s.lik, Val(name))) : Float64(θ)
+    cv = cavity(G, i, power)
+    d = length(cv.m)
+    m = Vector{Float64}(cv.m) .+ s.offset
+    S = Matrix{Float64}(cv.S)
+    return ForwardDiff.derivative(t -> begin
+        tt = _tm_dual(HyperLik(s.lik, name, t), s.y, m, S, qr, power)
+        [tt.lz; vec(tt.μ); vec(tt.Σ)]
+    end, θv)
+end
