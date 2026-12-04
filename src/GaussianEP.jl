@@ -22,6 +22,7 @@ include("intrinsic.jl")
 include("lgm.jl")
 include("interface.jl")
 include("derivs.jl")
+include("hpmodel.jl")
 
 # User-facing API only (see PROPOSAL.md). Internal helpers are NOT exported but
 # remain reachable qualified, e.g. GaussianEP.set_Q0!, GaussianEP.rebuild!,
@@ -46,6 +47,7 @@ export QuadRule, trap_rule,
        glm_regpath, glm_autotune, ep_grid, warm_start,
        logml_grad, logml_grad_tau, logml_grad_site,
        EPGridResult, RegPath, AutoTuneResult,
+       HPModel, @epmodel, set_hp!, hyperparameters,
        GLMSites, ep_glm,
        spike_slab_glm, spike_slab_autotune, spike_slab_glm_autotune,
        inclusion_probs, support, slab_weight,
