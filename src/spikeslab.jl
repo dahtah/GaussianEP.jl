@@ -123,7 +123,7 @@ function _spurious_inclusion_warning!(G::EPApprox; ratio::Real=10.0)
     any(s -> s.lik isa SpikeSlabLik, G.model.sites) || return false
     chk = spurious_inclusion_check(G; ratio=ratio)
     chk.spurious || return false
-    @warn "EP converged to a likely spurious spike-and-slab fixed point: mean posterior inclusion probability $(round(chk.mean_posterior_inclusion, sigdigits=3)) is $(round(chk.ratio, sigdigits=3))x the prior inclusion probability $(round(1 - chk.prior_w, sigdigits=3)) (prior w=$(chk.prior_w)); log_ml=$(log_ml(G)) is untrustworthy — try a fresh fit, init=:zero, damp<1, robust=:adaptive, or a smaller warm-start step in w"
+    @warn "EP converged to a likely spurious spike-and-slab fixed point: mean posterior inclusion probability $(round(chk.mean_posterior_inclusion, sigdigits=3)) is $(round(chk.ratio, sigdigits=3))x the prior inclusion probability $(round(1 - chk.prior_w, sigdigits=3)) (prior w=$(chk.prior_w)); log_ml=$(log_ml(G; warn=false)) is untrustworthy — try a fresh fit, init=:zero, damp<1, robust=:adaptive, or a smaller warm-start step in w"
     return true
 end
 

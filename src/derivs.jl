@@ -644,6 +644,9 @@ function _tm1_analytic_θ(l::NonEdgeLik, ::Val{:τ}, θ, y, m1, s2, power)
 end
 
 # HyperLik dispatch into the EXISTING moment machinery with the Dual θ
+# (and not the generic tensor quadrature, so the EP loop must not swap in its
+# diagnostic variant: src/ep.jl `_special_moment_rule`)
+_special_moment_rule(::HyperLik) = true
 log_dens(w::HyperLik, η, y) = _log_dens_θ(w.lik, Val(w.name), w.θ, η, y)
 _tm1_analytic(w::HyperLik, y, m1, s2, power) = _tm1_analytic_θ(w.lik, Val(w.name), w.θ, y, m1, s2, power)
 # rank-d NonEdgeLik: use the τ-parameterized analytic rule when available

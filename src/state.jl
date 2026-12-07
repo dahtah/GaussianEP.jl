@@ -357,11 +357,30 @@ function apply_sites!(st::DenseState, A::AbstractMatrix, δq::AbstractVector, δ
     d = δq[J]                                       # b = |J|
     all(isfinite, 1 ./ d) || return nothing
     b = length(J)
-    AJ   = w === nothing ? A[:, J]                 : copyto!(view(_wsmat!(w.AJ, p, B), :, 1:b), A[:, J])
-    SAJ  = w === nothing ? SA[:, J]                : copyto!(view(_wsmat!(w.SAJ, p, B), :, 1:b), SA[:, J])
     SAA  = w === nothing ? Matrix{T}(undef, B, B)  : view(_wsmat!(w.SAA, B, B), 1:B, 1:B)
     mul!(SAA, A', SA)                               # B×B, symmetric up to roundoff
-    SAAJ = w === nothing ? Matrix(SAA[J, J])       : copyto!(view(_wsmat!(w.SAAJ, B, B), 1:b, 1:b), SAA[J, J])
+    if w === nothing
+        AJ   = A[:, J]
+        SAJ  = SA[:, J]
+        SAAJ = Matrix(SAA[J, J])
+    else
+        # in-place column gathers into the workspace buffers — indexing with
+        # a vector (A[:, J]) allocates a p×b matrix per batch, which dominated
+        # the mini-batch allocation profile (perf_alloc.md §5)
+        AJb  = _wsmat!(w.AJ, p, B)
+        SAJb = _wsmat!(w.SAJ, p, B)
+        AJ   = view(AJb, :, 1:b)
+        SAJ  = view(SAJb, :, 1:b)
+        for (lj, j) in enumerate(J)
+            copyto!(view(AJb, :, lj), view(A, :, j))
+            copyto!(view(SAJb, :, lj), view(SA, :, j))
+        end
+        SAAJb = _wsmat!(w.SAAJ, B, B)
+        SAAJ  = view(SAAJb, 1:b, 1:b)
+        for (lj, j) in enumerate(J), (lk, k) in enumerate(J)
+            SAAJb[lj, lk] = SAA[j, k]
+        end
+    end
     M    = w === nothing ? Matrix{T}(undef, b, b)  : view(_wsmat!(w.M, B, B), 1:b, 1:b)
     Minv = w === nothing ? Matrix{T}(undef, b, b)  : view(_wsmat!(w.Minv, B, B), 1:b, 1:b)
     u    = w === nothing ? Vector{T}(undef, b)     : view(_wsvec!(w.u, B), 1:b)
@@ -380,29 +399,58 @@ function apply_sites!(st::DenseState, A::AbstractMatrix, δq::AbstractVector, δ
         end
         ld = 2 * sum(log, diag(C.L)) + sum(log, d)
         (isfinite(ld) && ld > -600) || return nothing
-        ldiv!(Minv, C, Matrix{T}(I, b, b))  # Minv = M⁻¹ = D·K⁻¹ (I b×b is small)
+        # identity RHS from the workspace buffer (a fresh Matrix{I} per batch
+        # showed up in the allocation profile); w.Ib is maintained identity
+        Ib = w === nothing ? Matrix{T}(I, b, b) : view(w.Ib, 1:b, 1:b)
+        ldiv!(Minv, C, Ib)             # Minv = M⁻¹ = D·K⁻¹
     else
         # mixed-sign d: K = I + SAAJ·D is nonsymmetric but similar to the
         # symmetric S = I + L'·D·L with SAAJ ≈ L·L' (SAAJ is PSD): K = L·S·L⁻¹.
         # One Cholesky of S gives the PD test (S PD ⟺ all eigs of K > 0 ⟺
         # Q⁺ = Q + A_J D A_J' stays PD) and logdet K = logdet S; the inverse is
-        # K⁻¹ = L·S⁻¹·L⁻¹ (NOT L·S⁻¹·L'), and M⁻¹ = K⁻¹·D.
+        # K⁻¹ = L·S⁻¹·L⁻¹ (NOT L·S⁻¹·L'), and M⁻¹ = D·K⁻¹ (M = K·D⁻¹).
         ε = 1e-12 * max(tr(SAAJ), 1.0) / b
-        Lc = try
-            cholesky(Symmetric(Matrix(SAAJ) + ε * I))
-        catch
-            return nothing
+        # all temporaries live in the M / Minv workspace buffers (they are
+        # not needed until M⁻¹ is assembled at the end); w === nothing keeps
+        # the simple allocating version
+        if w === nothing
+            Lc = try
+                cholesky(Symmetric(Matrix(SAAJ) + ε * I))
+            catch
+                return nothing
+            end
+            L = Lc.L
+            S = I + L' * Diagonal(d) * L   # symmetric, similar to K = I + SAAJ·D
+        else
+            M .= SAAJ
+            @inbounds for i in 1:b
+                M[i, i] += ε
+            end
+            Lc = try
+                cholesky(Symmetric(M))
+            catch
+                return nothing
+            end
+            L = Lc.L
+            # S = I + L'·D·L into Minv. NB: the product MUST go through mul! —
+            # a broadcast like `Minv .= Diagonal(d) .* L` reads the STALE upper
+            # triangle of the Cholesky factor (LowerTriangular masks in
+            # getindex, not in broadcast), corrupting S
+            mul!(M, Diagonal(d), L)      # M = D·L
+            mul!(Minv, L', M)            # Minv = L'·D·L
+            @inbounds for i in 1:b
+                Minv[i, i] += 1
+            end
         end
-        L = Lc.L
-        S = I + L' * Diagonal(d) * L   # symmetric, similar to K = I + SAAJ·D
         C = try
-            cholesky(Symmetric(S))      # fails ⟺ S not PD ⟺ K not PD → fallback
+            cholesky(Symmetric(w === nothing ? S : Minv))  # fails ⟺ S not PD ⟺ K not PD → fallback
         catch
             return nothing
         end
         ld = 2 * sum(log, diag(C.L))    # logdet K = logdet S (similar matrices)
         (isfinite(ld) && ld > -600) || return nothing
-        ldiv!(SAAJ, C, Matrix{T}(I, b, b))  # SAAJ (no longer needed) = S⁻¹
+        Ib = w === nothing ? Matrix{T}(I, b, b) : view(w.Ib, 1:b, 1:b)
+        ldiv!(SAAJ, C, Ib)             # SAAJ (no longer needed) = S⁻¹
         mul!(M, L, SAAJ)                # M = L S⁻¹
         rdiv!(M, LowerTriangular(L))    # M = L S⁻¹ L⁻¹ = K⁻¹
         lmul!(Diagonal(d), M)           # M = D K⁻¹ = M⁻¹  (M = K D⁻¹ ⟹ M⁻¹ = D K⁻¹)
@@ -450,10 +498,18 @@ function sync!(st::DenseState)
     C = try
         cholesky(Symmetric(st.Q))
     catch
-        # Q drifted non-PD between syncs (extreme site precisions): project
-        # onto the PSD cone and continue instead of throwing
+        # Q drifted non-PD between syncs (a downdate that passed the K-guard
+        # against a drifted Σ). Project onto the PSD cone and continue instead
+        # of throwing. The clamp floor must be RELATIVE to the spectrum
+        # (1e-12·λmax): an absolute 1e-12 floor is below the reconstruction
+        # roundoff (ε·λmax·√p) whenever λmax is large — the spike-slab
+        # all-included collapse has λ ~ 1e25, where the negative eigenvalues
+        # are roundoff-relative (−1e9) and an absolute floor leaves the
+        # reconstruction non-PD, crashing the second cholesky.
         F = eigen(Symmetric(st.Q))
-        st.Q .= Symmetric(F.vectors * Diagonal(clamp.(F.values, 1e-12, Inf)) * F.vectors')
+        all(isfinite, F.values) || throw(ErrorException("sync!: Q has non-finite eigenvalues; state unrecoverable, refit"))
+        floor = 1e-12 * maximum(abs, F.values)
+        st.Q .= Symmetric(F.vectors * Diagonal(clamp.(F.values, floor, Inf)) * F.vectors')
         cholesky(Symmetric(st.Q))
     end
     st.Σ .= inv(Symmetric(st.Q))

@@ -6,7 +6,15 @@
 ep
 GaussianEP.fit!
 log_ml
+min_ess
 ```
+
+Per-site quadrature-quality diagnostics live on the result: `G.site_ess`
+(ESS of the nodes behind each site's last tilted moments, `NaN` when the
+moments are closed form), `G.site_degenerate` / `G.ndegenerate` /
+`G.ndegenerate_total` (degenerate no-op updates — the tilted integrand ≈ 0 on
+every node or a single node carrying all the weight — which silently drop the
+factor from `log_ml`; `log_ml` warns when they are present).
 
 ## Models and sites
 

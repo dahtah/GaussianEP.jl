@@ -559,3 +559,223 @@ macro epmodel(args...)
         end
     end
 end
+
+# ===========================================================================
+# autotune_logml: gradient-based maximisation of the EP log marginal
+# likelihood over the DECLARED hyperparameters of an HPModel.
+#
+# The gradient of log_ml wrt a hyperparameter at the EP fixed point
+# (Seeger 2005, src/derivs.jl):
+#   - a hyperparameter in the Q0 expression contributes via dQ0 = ∂Q0/∂θ
+#     (logml_grad(G; dQ0=...)); ∂Q0/∂θ is taken by CENTRAL FINITE DIFFERENCES
+#     of the generated base_of_θ closure (cheap, and robust — the closure may
+#     contain Dual-unsafe operations such as inv/cholesky, e.g. GP kernels);
+#   - in the r0= expression: same, via dr0;
+#   - a SITE hyperparameter: logml_grad(G; site=[(i, name) ...]) with the
+#     per-likelihood dlog_dens_dθ (built-ins have analytic rules; custom
+#     likelihoods must define GaussianEP.dlog_dens_dθ — or accept Duals in
+#     their constructor for the generic ForwardDiff fallback).
+# Bounds from the declarations are enforced by an unconstrained transform
+# (positive hyperparameters are optimised in log-space, per HPMODEL.md TODO).
+# Each iteration: set_hp! (rebuild via build), warm_start, fit!, then the
+# gradient step with backtracking in the transformed space.
+# ===========================================================================
+
+# per-hyperparameter unconstrained transform from the declared bounds
+# (z <-> θ, plus ∂θ/∂z for the chain rule)
+function _hp_transform(M::HPModel, i::Int)
+    lo, hi = M.bounds[i]
+    if lo == -Inf && hi == Inf
+        return (to_z = θ -> θ, from_z = z -> z, dθdz = z -> 1.0)
+    elseif hi == Inf
+        return (to_z = θ -> log(θ - lo), from_z = z -> lo + exp(z), dθdz = z -> exp(z))
+    elseif lo == -Inf
+        return (to_z = θ -> log(hi - θ), from_z = z -> hi - exp(z), dθdz = z -> -exp(z))
+    else
+        σ(z) = 1 / (1 + exp(-z))
+        return (to_z = θ -> log((θ - lo) / (hi - θ)),
+                from_z = z -> lo + (hi - lo) * σ(z),
+                dθdz = z -> (hi - lo) * σ(z) * (1 - σ(z)))
+    end
+end
+
+# gradient of log_ml wrt the FLAT declared θ at the current fit G
+function _logml_grad_flat(M::HPModel, G::EPApprox; qr=nothing)
+    n = length(M.names)
+    g = zeros(n)
+    # base (Q0) component: dQ0 = ∂Q0/∂θ by central FD of base_of_θ
+    if !isempty(M.base_idx)
+        θb = [M.values[i] for i in M.base_idx]
+        for (k, i) in enumerate(M.base_idx)
+            h = 1e-5 * max(abs(θb[k]), 1e-3)
+            θp = copy(θb); θp[k] += h
+            θm = copy(θb); θm[k] -= h
+            dQ0 = (M.base_of_θ(Tuple(θp)) .- M.base_of_θ(Tuple(θm))) ./ (2h)
+            g[i] += logml_grad(G; dQ0=Matrix(dQ0))
+        end
+    end
+    # r0 component: dr0 = ∂r0/∂θ by central FD of r0_of
+    if M.r0_of !== nothing && !isempty(M.r0_idx)
+        θr = [M.values[i] for i in M.r0_idx]
+        for (k, i) in enumerate(M.r0_idx)
+            h = 1e-5 * max(abs(θr[k]), 1e-3)
+            θp = copy(θr); θp[k] += h
+            θm = copy(θr); θm[k] -= h
+            dr0 = (M.r0_of(Tuple(θp)) .- M.r0_of(Tuple(θm))) ./ (2h)
+            g[i] += logml_grad(G; dr0=Vector(dr0))
+        end
+    end
+    # site components (names matched to site likelihoods)
+    for (nm, idxs) in M.site_map
+        i = findfirst(==(nm), M.names)
+        g[i] += logml_grad(G; site=[(Int(j), nm) for j in idxs], qr=qr)
+    end
+    return g
+end
+
+"""
+    autotune_logml(M::HPModel; G=nothing, maxit=50, tol=1e-4,
+                   step0=1.0, qr=nothing, verbose=false, fit_kwargs...) ->
+                   NamedTuple(; θ, G, logml, niter, history)
+
+Maximise the EP log marginal likelihood over the DECLARED hyperparameters of
+`M`, starting from the current values (or a warm start from `G`). The
+ascent uses nonlinear conjugate gradients (Polak–Ribière+ with restarts —
+plain gradient ascent crawls in the narrow valleys typical of log_ml
+surfaces), each iteration refitting warm-started (`set_hp!` → `warm_start`
+→ `fit!`) along the fixed-point gradient of `log_ml`
+([`logml_grad`](@ref): base `dQ0`/`dr0` parts by finite differences of the
+generated Q0/r0 closures — robust to Dual-unsafe expressions — and site parts
+through the per-likelihood analytic `dlog_dens_dθ`), with backtracking in an
+unconstrained space built from the declared bounds (positive hyperparameters
+are optimised in log-space). Stops when the relative improvement of `log_ml`
+falls below `tol` (or `maxit` iterations). `qr` is the quadrature rule for the
+per-site gradient expectations (default: per-site smart rule, see
+[`logml_grad_site`](@ref)).
+
+Returns `(θ = optimal values in declaration order, G = refit at θ,
+logml, niter, history)`. A hyperparameter whose site likelihood has no
+`dlog_dens_dθ` (and no Dual-accepting constructor) makes the gradient throw —
+tune such models with [`ep_grid`](@ref) instead.
+
+Example:
+```julia
+Mh = @epmodel (τ: 0.1 > 0) (σ: 1.0 > 0) EPModel(τ*Ĩ, glm_model(X, y, GLik(σ), 1.0).sites)
+r = autotune_logml(Mh; maxit=30)
+r.θ        # (τ*, σ*)
+r.G        # EPApprox at the optimum
+```
+"""
+function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
+                        maxit::Int=100, tol::Float64=1e-4, step0::Float64=1.0,
+                        step_max::Float64=8.0, qr=nothing, backend::Symbol=:auto,
+                        verbose::Bool=false, fit_kwargs...)
+    tr = [_hp_transform(M, i) for i in eachindex(M.names)]
+    θ = copy(M.values)
+    z = [tr[i].to_z(θ[i]) for i in eachindex(θ)]
+    # initial fit at the declared values
+    # backend= goes to the CONSTRUCTION calls (ep / warm_start); the rest of
+    # fit_kwargs is forwarded to every fit! (which does not accept backend)
+    if G === nothing
+        G = ep(M.model; backend=backend, fit_kwargs...)
+    elseif G.model !== M.model
+        G = warm_start(M.model, G; backend=backend)
+        fit!(G; fit_kwargs...)
+    end
+    logml = log_ml(G)
+    history = [logml]
+    step = step0
+    dprev = nothing                               # CG direction (z-space)
+    gprev = nothing
+    verbose && println("autotune_logml: start log_ml=", round(logml, digits=6), " at θ=", round.(θ, sigdigits=4))
+    for it in 1:maxit
+        gθ = try
+            _logml_grad_flat(M, G; qr=qr)
+        catch e
+            @warn "autotune_logml: gradient evaluation failed ($(sprint(showerror, e))) — stopping at the current values"
+            break
+        end
+        gz = [gθ[i] * tr[i].dθdz(z[i]) for i in eachindex(z)]
+        gn = sqrt(sum(abs2, gz))
+        gn < 1e-12 && break                       # already stationary
+        # Polak–Ribière+ conjugate direction (restart when β ≤ 0)
+        dir = gz ./ gn                            # gradient (steepest) part
+        if dprev !== nothing && gprev !== nothing
+            β = dot(gz, gz .- gprev) / dot(gprev, gprev)
+            if β > 0
+                dir = dir .+ β .* dprev          # CG: keep the previous direction
+            end
+        end
+        dprev, gprev = dir, gz
+        # one line-search evaluation at step s (rebuild + warm refit); returns
+        # (log_ml, G, z, θ) or nothing if the step failed/diverged
+        function try_step(s)
+            ztry = z .+ s .* dir
+            θtry = [tr[i].from_z(ztry[i]) for i in eachindex(z)]
+            try
+                set_hp!(M, Tuple(θtry))
+                Gt = warm_start(M.model, G; backend=backend)
+                fit!(Gt; fit_kwargs...)
+                lml = log_ml(Gt)
+                (converged(Gt) && lml > logml) || return nothing
+                return (lml, Gt, ztry, θtry)
+            catch
+                return nothing
+            end
+        end
+        # line search: BACKTRACK from the trust radius, then EXPAND while it
+        # keeps improving (so the radius recovers quickly after a collapse)
+        improved = false
+        s_acc = nothing
+        s = step
+        for _ in 1:12
+            r = try_step(s)
+            if r !== nothing
+                s_acc = (s, r)
+                break
+            end
+            s *= 0.5
+        end
+        if s_acc === nothing && dprev !== dir
+            # no improving step along the CG direction: restart from the pure
+            # gradient direction once before giving up
+            dprev = dir = gz ./ gn
+            s = step
+            for _ in 1:12
+                r = try_step(s)
+                if r !== nothing
+                    s_acc = (s, r)
+                    break
+                end
+                s *= 0.5
+            end
+        end
+        if s_acc !== nothing
+            improved = true
+            s2 = s_acc[1] * 2
+            while s2 <= step_max
+                r = try_step(s2)
+                r === nothing && break
+                s_acc = (s2, r)
+                s2 *= 2
+            end
+            s, r = s_acc
+            G, logml, z, θ = r[2], r[1], r[3], r[4]
+            step = min(s, step_max)
+        end
+        push!(history, logml)
+        verbose && println("autotune_logml: it ", it, " log_ml=", round(logml, digits=6), " θ=", round.(θ, sigdigits=4))
+        if !improved
+            break                                 # no ascent direction found at any step
+        end
+        if abs(history[end] - history[end-1]) < tol * (1 + abs(logml))
+            break                                  # relative improvement below tol
+        end
+    end
+    # final state: M is at the last TRIED point — restore the best
+    set_hp!(M, Tuple(θ))
+    G = warm_start(M.model, G; backend=backend)
+    fit!(G; fit_kwargs...)
+    return (θ = Tuple(θ), G = G, logml = log_ml(G), niter = length(history) - 1,
+            history = history)
+end

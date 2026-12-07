@@ -59,7 +59,9 @@ end
 @testset "spurious all-included fixed point: diagnostic fires" begin
     (; X, yb, G) = _spurious_glm_G()
     @test G.status === :converged                      # it really "converged"
-    @test log_ml(G) < -1e20                            # garbage evidence
+    # garbage evidence of either sign (~±1e25; the sign depends on the exact
+    # collapse path — e.g. adaptive-resync syncs en route — so test magnitude)
+    @test abs(log_ml(G)) > 1e20
     chk = GaussianEP.spurious_inclusion_check(G)
     @test chk.spurious === true
     @test chk.prior_w ≈ 0.92

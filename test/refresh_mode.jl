@@ -108,6 +108,20 @@ end
     @test maximum(abs.(st1.Σ .- st2.Σ)) < 1e-8
     @test maximum(abs.(st1.μ .- st2.μ)) < 1e-8
     @test abs(st1.logdetQ - st2.logdetQ) < 1e-8
+    # same update through the reusable BatchWS buffers (the mini-batch hot
+    # path always passes w): regression — the buffered mixed-sign branch once
+    # built S = I + L'DL with a broadcast that read the STALE upper triangle of
+    # the Cholesky factor, corrupting Σ by O(1) only when w ≠ nothing
+    st4 = GaussianEP.DenseState(Q0, r0)
+    w = GaussianEP.BatchWS{Float64}()
+    GaussianEP._fit_batchws!(w, p, B)
+    applied4 = GaussianEP.apply_sites!(st4, A, δq, δr; w=w)
+    @test applied4 !== nothing
+    @test maximum(abs.(st4.Q .- st2.Q)) < 1e-10
+    @test maximum(abs.(st4.r .- st2.r)) < 1e-12
+    @test maximum(abs.(st4.Σ .- st2.Σ)) < 1e-8
+    @test maximum(abs.(st4.μ .- st2.μ)) < 1e-8
+    @test abs(st4.logdetQ - st2.logdetQ) < 1e-8
     # non-PD combined update: returns nothing (caller falls back per-site)
     st3 = GaussianEP.DenseState(Q0, r0)
     @test GaussianEP.apply_sites!(st3, A, -100 .* ones(B), δr) === nothing
@@ -123,4 +137,61 @@ end
     @test abs(log_ml(Gp) - log_ml(Gs)) < 1e-5
     @test maximum(abs.(mean(Gb) .- mean(Gs))) < 1e-4
     @test maximum(abs.(mean(Gp) .- mean(Gs))) < 1e-4
+end
+
+@testset "adaptive Woodbury-drift resync (DenseState ΣQ = I probe)" begin
+    rng = MersenneTwister(31)
+    p2, n = 40, 300
+    X = randn(rng, p2, n)
+    y = rand(rng, n) .> 0.5
+    M = glm_model(X, y, Logit(), 0.1)
+    G = ep(M; backend=:dense, tol=1e-10, maxcycles=200, verbose=false)
+    st = G.state
+    ws = G.ws
+    avs = GaussianEP._site_row_views(G)
+    @test avs !== nothing
+    # exact state (fresh sync): probe at the roundoff floor (well-conditioned
+    # here, so ≤1e-10 — and far below the trigger threshold)
+    GaussianEP.sync!(st)
+    @test GaussianEP._drift_residual(st, G, avs, ws, 1) < 1e-10
+    @test GaussianEP._drift_residual(st, G, avs, ws, 7) < 1e-10
+    # Σ drift (any entry): the ΣQ = I column residual picks it up
+    st.Σ[1, 1] += 1e-6
+    @test GaussianEP._drift_residual(st, G, avs, ws, 1) > 1e-8
+    GaussianEP.sync!(st)
+    # μ drift (incremental μ vs exact Σr): also monitored (relative probe)
+    st.μ[2] += 1e-3 * max(norm(st.μ), 1.0)
+    @test GaussianEP._drift_residual(st, G, avs, ws, 3) > 1e-8
+    GaussianEP.sync!(st)
+    @test GaussianEP._drift_residual(st, G, avs, ws, 3) < 1e-10
+    # CholeskyState: the probe compares the factor against the exact
+    # Q = τQ0 + Σᵢ qᵢaᵢaᵢ' (LL'·Q_exact = I) — a fresh fit's factor is at the
+    # roundoff floor; corrupting the FACTOR trips it
+    Gc = ep(M; backend=:cholesky, tol=1e-10, maxcycles=200, verbose=false)
+    stc = Gc.state
+    wsc = Gc.ws
+    avsc = GaussianEP._site_row_views(Gc)
+    @test GaussianEP._drift_residual(stc, Gc, avsc, wsc, 1) < 1e-8
+    stc.C.factors[1, 1] *= 1.001         # perturb the factor's first pivot
+    @test GaussianEP._drift_residual(stc, Gc, avsc, wsc, 1) > 1e-8
+    # the repair: rebuild from sites re-anchors the factor exactly
+    GaussianEP._rebuild_state_from_sites!(stc, Gc, avsc)
+    @test GaussianEP._drift_residual(stc, Gc, avsc, wsc, 1) < 1e-10
+    # end-to-end: purely adaptive (no cadence backstop) reaches the same fixed
+    # point as the default — the probe alone keeps the drift sub-critical
+    M2 = glm_model(X, y, Logit(), 0.1)
+    Ga = ep(M2; backend=:dense, resync=typemax(Int), tol=1e-10, maxcycles=400, verbose=false)
+    @test Ga.status === :converged
+    @test abs(log_ml(Ga) - log_ml(G)) < 1e-7
+    # ... including in mini-batch mode (rank-B applies drift faster per step)
+    Gb = ep(M2; backend=:dense, batch=32, resync=typemax(Int), tol=1e-10,
+            maxcycles=400, verbose=false)
+    @test Gb.status === :converged
+    @test abs(log_ml(Gb) - log_ml(G)) < 1e-7
+    # CholeskyState too: purely adaptive (probe + rebuild-from-sites) reaches
+    # the same fixed point as the cadence fit
+    Gcc = ep(M2; backend=:cholesky, resync=typemax(Int), tol=1e-10,
+             maxcycles=400, verbose=false)
+    @test Gcc.status === :converged
+    @test abs(log_ml(Gcc) - log_ml(ep(M2; backend=:cholesky, tol=1e-10, maxcycles=400, verbose=false))) < 1e-7
 end

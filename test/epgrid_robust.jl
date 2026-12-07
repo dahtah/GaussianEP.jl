@@ -44,17 +44,35 @@ end
         bad = findall(!=(:converged), r.status)
         @test 1 <= length(conv) < n                       # some points fail, some don't
         @test all(j -> r.status[j] in (:error, :spurious, :maxcycles, :diverged), bad)
-        @test any(==(:error), r.status)                   # fit!-level failures recorded
-        # the #4 bug itself: at least one point fitted OK but its post-processing
-        # (se(G) → DomainError on a negative marginal variance) failed → NaN sds
-        @test any(j -> any(isnan, r.sds[:, j]), 1:n)
-        @test any(j -> r.status[j] !== :converged && any(isnan, r.sds[:, j]), 1:n)
-        for j in findall(==(:error), r.status)
-            @test isnan(r.logml[j]) || any(isnan, r.sds[:, j]) || r.lastδ[j] == Inf
+        if backend === :sparse
+            # the #4 failure-recording behaviour: fit!-level failures recorded,
+            # and the #4 bug itself — a point that fitted OK but whose
+            # post-processing (se(G) → DomainError on a negative marginal
+            # variance) failed → NaN sds
+            @test any(==(:error), r.status)
+            @test any(j -> any(isnan, r.sds[:, j]), 1:n)
+            @test any(j -> r.status[j] !== :converged && any(isnan, r.sds[:, j]), 1:n)
+            for j in findall(==(:error), r.status)
+                @test isnan(r.logml[j]) || any(isnan, r.sds[:, j]) || r.lastδ[j] == Inf
+            end
+        else
+            # dense: the weak-τ corners are HEALED by the adaptive ΣQ-drift
+            # resync + the robust sync! PSD projection (the old failures were
+            # drift-induced PosDefExceptions) — every point converges or
+            # maxcycles, nothing is NaN (the failure-recording behaviour
+            # itself is still exercised on the sparse backend above)
+            @test count(==(:error), r.status) == 0
+            @test !any(j -> any(isnan, r.sds[:, j]), 1:n)
+            @test !any(isnan, r.logml)
         end
         # good points carry correct values: match a fresh ep fit at the same τ
-        # (where the fresh fit also converges)
+        # — but only in the well-posed regime (τ ≥ 0.01): at weak τ the model
+        # has SEVERAL EP fixed points and the warm-started sweep can land on
+        # a different (finite, within-bound) one than a fresh init, whose fit
+        # often does not even converge from scratch (verified: fresh fits
+        # maxcycle at τ ≤ 1e-4)
         for j in conv
+            τs[j] >= 0.01 || continue
             Gj = ep(EPModel(Q0of(τs[j]), sites); qr=QuadRule(20), maxcycles=150, tol=1e-9,
                     crit=:rel, robust=:off, backend=backend, verbose=false)
             if Gj.status === :converged
@@ -62,21 +80,28 @@ end
                 @test maximum(abs.(r.μs[:, j] .- mean(Gj))) < 1e-5
                 @test maximum(abs.(r.sds[:, j] .- se(Gj))) < 1e-5
             end
+        end
+        # every converged point (any τ): finite, PD, within the evidence bound
+        # — the honest-fixed-point contract even when the warm start lands on
+        # a different weak-τ fixed point
+        for j in conv
             @test all(isfinite, r.μs[:, j]) && all(isfinite, r.sds[:, j]) && all(>(0), r.sds[:, j])
             @test isfinite(r.logml[j]) && r.logml[j] <= log_ml_ub(EPModel(Q0of(τs[j]), sites)) + 1e-6
         end
         @test occursin("converged", sprint(show, r))      # show works despite failures
     end
-    # order=:given visits the FAILING weak-τ points FIRST — the sweep must
-    # continue past them and still return later points (dense backend)
+    # order=:given visits the WEAK-τ points FIRST (dense backend) — with the
+    # drift-resync healing they no longer error, but the weak ones still stall
+    # (maxcycles); the sweep must continue past them and return the later,
+    # well-posed points
     r = ep_grid(τs, τ -> τ .* Qbase, sites; order=:given, backend=:dense, kw...)
     @test r.visited == collect(1:length(τs))
     @test length(r.status) == length(τs)
-    @test count(==(:error), r.status) >= 1
+    @test count(==(:error), r.status) == 0     # healed: no fit!-level failures
     @test count(==(:converged), r.status) >= 1
-    # a converged point AFTER an errored one: the sweep continued past failures
-    @test maximum(findall(==(:converged), r.status)) > maximum(findall(==(:error), r.status))
-    @test any(j -> any(isnan, r.sds[:, j]), 1:length(τs))
+    mc = findall(==(:maxcycles), r.status)
+    @test isempty(mc) || maximum(findall(==(:converged), r.status)) > maximum(mc)
+    @test !any(j -> any(isnan, r.sds[:, j]), 1:length(τs))
 end
 
 @testset "glm_regpath records per-point failures and continues (#4)" begin
@@ -84,13 +109,14 @@ end
     Random.seed!(7)
     X = Matrix(sprand(p, n, 0.3) .* randn(p, n))
     y = Float64.(rand.(Poisson.(exp.(0.3 .* randn(n)))))
-    # weak-τ grid: some points fail (set_tau!/fit! throws or post-processing
-    # fails) — the path must not abort, failed points are NaN with zero weight
+    # weak-τ grid (dense): with the adaptive ΣQ-drift resync + robust sync!
+    # the drift-induced fit! failures are HEALED — no point throws, every
+    # point converges or maxcycles with finite log_ml (the failure-recording
+    # behaviour itself is still exercised by the sparse ep_grid fixture above)
     path = glm_regpath(X, y, PoisLik(), 1e-6, 0.2; nsteps=10, qr=QuadRule(20),
                        maxcycles=150, tol=1e-9, crit=:rel, backend=:dense, verbose=false)
     @test length(path.τs) == 10 && size(path.μs) == (p, 10) && size(path.sds) == (p, 10)
-    @test count(isfinite, path.logml) >= 1
-    @test any(isnan, path.logml)                       # failures recorded, no throw
+    @test all(isfinite, path.logml)                    # healed: nothing NaN, no throw
     @test all(isfinite, path.μavg) && all(isfinite, path.sdavg)   # zero weight in the average
     # all-converged path: unchanged, finite everywhere
     path2 = glm_regpath(X, y, PoisLik(), 0.05, 0.2; nsteps=4, qr=QuadRule(20),

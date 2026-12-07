@@ -294,6 +294,12 @@ function _tm1_analytic(g::GLik, y::Real, m1::Real, s2::Real, power::Float64)
 end
 _tm1_analytic(::GaussLik, y::AbstractVector, m1::Real, s2::Real, power::Float64) =
     length(y) == 1 ? _tm1_analytic(GLik(), y[1], m1, s2, power) : nothing
+# scalar y (rank-1 GaussLik sites, e.g. glm_model(X, y, GaussLik())): the factor
+# is N(y; η, 1) = GLik(σ=1) (log_dens matches bit-identically), so the closed
+# form applies — without this the hot path falls back to node quadrature for a
+# likelihood whose tilted moments are exact.
+_tm1_analytic(::GaussLik, y::Real, m1::Real, s2::Real, power::Float64) =
+    _tm1_analytic(GLik(), y, m1, s2, power)
 
 function _tm1_analytic(::IsingLik, y, m1::Real, s2::Real, power::Float64)
     t = tanh(m1/s2)
@@ -769,6 +775,27 @@ function _gh_underresolved_d(ess::Real, amax::Real, reff::Real, grange::Real, k1
     (ess < max(2.0, 0.1*k1)) || (amax >= 0.45) || (reff > 25.0) || (grange > 1e10)
 end
 
+"""
+    _quad_noop(lz, ess) -> Bool
+
+True when a tilted-moment quadrature carried NO information about the site
+factor, so the resulting site update is a no-op by construction
+(`dQ = dr = 0`, the factor is silently ignored):
+
+- `lz = -Inf`: the tilted integrand is ≈ 0 on every node (e.g. the cavity sits
+  entirely inside a hard core, or a hard wall lies many cavity sds away) — see
+  the `!isfinite(lz)` branches of `_tm1_scalar_d` / `_tilted_quad_diag`;
+- `ess ≈ 1`: a single node carries (essentially) all the weight, so the tilted
+  variance underflows and the routines return the CAVITY moments instead
+  (the `σ2raw ≤ 1e-11` / `maximum(a) ≥ 1-1e-12` branches).
+
+These are the two failure modes counted by `EPApprox.ndegenerate`
+(DECONV_EP.md §5): they make `log_ml` silently omit the factor, and they can
+disable an entire interaction (the deconvolution model's repulsion walls).
+`ess = NaN` (analytic rule, quadrature-free moments) is NOT degenerate.
+"""
+_quad_noop(lz::Real, ess::Real) = !isfinite(lz) || (ess < 1 + 1e-6)
+
 # log of the tilted integrand incl. the cavity normaliser:
 #   g(η) = α·log_dens(lik, η, y) − (η−m)²/(2s2) − ½log(2π s2)
 _tilted_g(lik::Likelihood, y, m::Real, s2::Real, power::Float64, η::Real) =
@@ -1117,7 +1144,10 @@ function _adaptive_fallback_d(lik::Likelihood, y, m::AbstractVector, S::Abstract
     mv = Vector{Float64}(m)
     Sm = Symmetric(Matrix{Float64}(S))
     s = sqrt.(diag(Sm))
-    Ns = d == 3 ? (11, 21) : (41, 81)
+    # refinement sizes: 21^d nodes at the fine rung — keep (41, 81) only in
+    # rank 2 (1681 / 6561 nodes); rank ≥ 3 needs the coarse pair (11, 21) or
+    # the fine rung explodes (21³ ≈ 9k, 21⁴ ≈ 195k — fine; 81⁴ ≈ 43M — not)
+    Ns = d <= 2 ? (41, 81) : (11, 21)
     # (a)+(b): tilted mode + mode-centered refined tensor trapezoid. The
     # mode-centered box resolves a narrow tilted peak inside a wide cavity,
     # but a log-CONVEX factor (||η||^β) can make the tilted density wider than
@@ -1148,9 +1178,9 @@ function _adaptive_fallback_d(lik::Likelihood, y, m::AbstractVector, S::Abstract
         r = _pick_trap_grid(cands)
         r !== nothing && return r
     end
-    # (d): Smolyak sparse grid with trapezoid base rules (option for d = 2–3)
-    if 2 <= d <= 3
-        qs = smolyak_rule(smolyak_level, d; base=:trap, L=L)
+    # (d): Smolyak sparse grid with trapezoid base rules (any rank ≥ 2)
+    if d >= 2
+        qs = smolyak_rule(max(smolyak_level, d), d; base=:trap, L=L)
         t = _tilted_quad_diag(Val(d), lik, y, mv, S, qs, false, power)
         if isfinite(t.lz) && all(isfinite, t.μ) && isposdef(Symmetric(Matrix{Float64}(t.Σ)))
             return (t.lz, Vector{Float64}(t.μ), Symmetric(Matrix{Float64}(t.Σ)))

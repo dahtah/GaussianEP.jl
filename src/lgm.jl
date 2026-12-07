@@ -153,3 +153,7 @@ end
 # skips the detector for this likelihood then; the internal Z-tiny fallback
 # still routes to quadrature inside tilted_moments above)
 _has_analytic_rule(::NonEdgeLik, power) = power == 1.0
+# `tilted_moments(::NonEdgeLik, ...)` above is NOT the generic tensor quadrature
+# (it can return the closed form at power = 1), so the EP loop keeps the plain
+# entry point for it and its sites report no node diagnostics (src/ep.jl)
+_special_moment_rule(::NonEdgeLik) = true

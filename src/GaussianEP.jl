@@ -37,7 +37,7 @@ include("hpmodel.jl")
 # packages (see docs/src/api.md). gmrf_1d stays exported as the minimal 1D
 # example used in the docs notebooks.
 export QuadRule, trap_rule,
-       ep, fit!, EPModel, EPApprox, Site, log_ml, log_ml_ub, logdensity, converged, se, safe_se, tilted_moments,
+       ep, fit!, EPModel, EPApprox, Site, log_ml, log_ml_ub, logdensity, converged, se, safe_se, tilted_moments, min_ess,
        loo_logp, loo_elpd, loo_pred, loo_loss, LogLoss, ZeroOneLoss,
        GLik, Logit, PoisLik, PoisLikA, ProbitLik, GaussLik, IsingLik, HardSphere,
        RepulseLik, ConfineLik, LaplaceLik, QuantileLik, SpikeSlabLik, BinomialLik,
@@ -47,7 +47,7 @@ export QuadRule, trap_rule,
        glm_regpath, glm_autotune, ep_grid, warm_start,
        logml_grad, logml_grad_tau, logml_grad_site,
        EPGridResult, RegPath, AutoTuneResult,
-       HPModel, @epmodel, set_hp!, hyperparameters,
+       HPModel, @epmodel, set_hp!, hyperparameters, autotune_logml,
        GLMSites, ep_glm,
        spike_slab_glm, spike_slab_autotune, spike_slab_glm_autotune,
        inclusion_probs, support, slab_weight,

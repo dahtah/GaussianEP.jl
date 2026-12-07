@@ -114,6 +114,9 @@ end
 
 # analytic rule → quadrature/robust machinery never touches constraint sites
 _has_analytic_rule(::TightConstraintLik, power) = true
+# ...and the rank-d moment rule is closed form too (src/ep.jl trait): constraint
+# sites never touch quadrature nodes, so they carry no site_ess diagnostic
+_special_moment_rule(::TightConstraintLik) = true
 # finite log-sup for the log_ml upper bound (src/ep.jl): N(0; η, σ²I) ≤ (2πσ²)^{-d/2}
 _log_sup(l::TightConstraintLik) = -(log(l.σ) + 0.5*log(2π))
 
