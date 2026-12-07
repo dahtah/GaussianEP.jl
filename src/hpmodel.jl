@@ -634,8 +634,9 @@ function _logml_grad_flat(M::HPModel, G::EPApprox; qr=nothing)
 end
 
 """
-    autotune_logml(M::HPModel; G=nothing, maxit=50, tol=1e-4,
-                   step0=1.0, qr=nothing, verbose=false, fit_kwargs...) ->
+    autotune_logml(M::HPModel; G=nothing, maxit=100, tol=1e-6, opttol=1e-4,
+                   step0=1.0, step_max=8.0, qr=nothing, backend=:auto,
+                   verbose=false, fit_kwargs...) ->
                    NamedTuple(; θ, G, logml, niter, history)
 
 Maximise the EP log marginal likelihood over the DECLARED hyperparameters of
@@ -648,10 +649,25 @@ surfaces), each iteration refitting warm-started (`set_hp!` → `warm_start`
 generated Q0/r0 closures — robust to Dual-unsafe expressions — and site parts
 through the per-likelihood analytic `dlog_dens_dθ`), with backtracking in an
 unconstrained space built from the declared bounds (positive hyperparameters
-are optimised in log-space). Stops when the relative improvement of `log_ml`
-falls below `tol` (or `maxit` iterations). `qr` is the quadrature rule for the
-per-site gradient expectations (default: per-site smart rule, see
+are optimised in log-space). `qr` is the quadrature rule for the per-site
+gradient expectations (default: per-site smart rule, see
 [`logml_grad_site`](@ref)).
+
+Two tolerances, with distinct roles:
+
+- `tol` — the **EP fit** tolerance, forwarded to EVERY inner `fit!` (the
+  initial `ep`/`warm_start`+`fit!`, both `fit!` calls in the line search and
+  the final refit), following the `_autotune_tau` convention for autotuners
+  (src/interface.jl), whose `tol` is likewise forwarded to every inner fit.
+  Default `1e-6` = `fit!`'s own default.
+- `opttol` — the **optimiser's** stop criterion: the ascent stops when the
+  relative improvement of `log_ml` falls below it,
+  `|Δ log_ml| < opttol·(1 + |log_ml|)` (default `1e-4`), or after `maxit`
+  iterations, or when no ascent direction is found.
+
+`backend` only affects the CONSTRUCTION calls (`ep` / `warm_start`, which
+take no fit keywords); every other keyword in `fit_kwargs...` (`maxcycles`,
+`crit`, `damp`, `robust`, ...) is forwarded to every inner `fit!`.
 
 Returns `(θ = optimal values in declaration order, G = refit at θ,
 logml, niter, history)`. A hyperparameter whose site likelihood has no
@@ -661,26 +677,28 @@ tune such models with [`ep_grid`](@ref) instead.
 Example:
 ```julia
 Mh = @epmodel (τ: 0.1 > 0) (σ: 1.0 > 0) EPModel(τ*Ĩ, glm_model(X, y, GLik(σ), 1.0).sites)
-r = autotune_logml(Mh; maxit=30)
+r = autotune_logml(Mh; maxit=30)              # default fit tol = 1e-6
+r = autotune_logml(Mh; tol=1e-9, maxcycles=500)   # tighter inner fits
 r.θ        # (τ*, σ*)
 r.G        # EPApprox at the optimum
 ```
 """
 function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
-                        maxit::Int=100, tol::Float64=1e-4, step0::Float64=1.0,
-                        step_max::Float64=8.0, qr=nothing, backend::Symbol=:auto,
-                        verbose::Bool=false, fit_kwargs...)
+                        maxit::Int=100, tol::Float64=1e-6, opttol::Float64=1e-4,
+                        step0::Float64=1.0, step_max::Float64=8.0, qr=nothing,
+                        backend::Symbol=:auto, verbose::Bool=false, fit_kwargs...)
     tr = [_hp_transform(M, i) for i in eachindex(M.names)]
     θ = copy(M.values)
     z = [tr[i].to_z(θ[i]) for i in eachindex(θ)]
     # initial fit at the declared values
-    # backend= goes to the CONSTRUCTION calls (ep / warm_start); the rest of
-    # fit_kwargs is forwarded to every fit! (which does not accept backend)
+    # backend= goes to the CONSTRUCTION calls (ep / warm_start, which take no
+    # fit keywords); tol and the rest of fit_kwargs are forwarded to every
+    # fit! (the _autotune_tau convention: `tol` is the EP fit tolerance)
     if G === nothing
-        G = ep(M.model; backend=backend, fit_kwargs...)
+        G = ep(M.model; backend=backend, tol=tol, fit_kwargs...)
     elseif G.model !== M.model
         G = warm_start(M.model, G; backend=backend)
-        fit!(G; fit_kwargs...)
+        fit!(G; tol=tol, fit_kwargs...)
     end
     logml = log_ml(G)
     history = [logml]
@@ -715,7 +733,7 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
             try
                 set_hp!(M, Tuple(θtry))
                 Gt = warm_start(M.model, G; backend=backend)
-                fit!(Gt; fit_kwargs...)
+                fit!(Gt; tol=tol, fit_kwargs...)
                 lml = log_ml(Gt)
                 (converged(Gt) && lml > logml) || return nothing
                 return (lml, Gt, ztry, θtry)
@@ -768,14 +786,14 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
         if !improved
             break                                 # no ascent direction found at any step
         end
-        if abs(history[end] - history[end-1]) < tol * (1 + abs(logml))
-            break                                  # relative improvement below tol
+        if abs(history[end] - history[end-1]) < opttol * (1 + abs(logml))
+            break                                  # relative improvement below opttol
         end
     end
     # final state: M is at the last TRIED point — restore the best
     set_hp!(M, Tuple(θ))
     G = warm_start(M.model, G; backend=backend)
-    fit!(G; fit_kwargs...)
+    fit!(G; tol=tol, fit_kwargs...)
     return (θ = Tuple(θ), G = G, logml = log_ml(G), niter = length(history) - 1,
             history = history)
 end
