@@ -796,6 +796,117 @@ disable an entire interaction (the deconvolution model's repulsion walls).
 """
 _quad_noop(lz::Real, ess::Real) = !isfinite(lz) || (ess < 1 + 1e-6)
 
+# ===========================================================================
+# SHAPE-mismatch trigger for the adaptive ladder (DECONV_EP.md §8)
+#
+# `_gh_underresolved` / `_gh_underresolved_d` flag CONCENTRATION: a single node
+# carrying the integral, or a log-range wider than the grid. A wall-type factor
+# spread over a thin shell (a smooth barrier around ‖η‖ ≈ r, a thin annulus of
+# an indicator, a hard edge straddling the nodes) fails neither: its weight is
+# spread over several nodes (ess 4-5), no node dominates (amax ≤ 0.3) and the
+# range over carrying nodes is small (reff ≈ 0-2) — yet the tilted moments are
+# wrong by 50-500% (the shell is thinner than the node spacing, so the nodes
+# sample the geometry, not the shape).
+#
+# The generalization of the `robust=:trap` cross-check (`moment_disagreement`:
+# compute the same tilted moments with a second, independent rule and compare)
+# to rank d, at a cost that stays inside the "cheap" budget: the comparison rule
+# is the SAME Gauss–Hermite family a little coarser, so the two rules share their
+# bias direction and any disagreement is a genuine resolution error.
+#
+#   rank 1:  k → max(4, k÷2)   nodes per dimension (10 vs 20 nodes)
+#   rank ≥ 2: k → max(4, k-1)  nodes per dimension (a plain tensor rule at small
+#            k is itself inaccurate — k÷2 disagrees by up to 2e-1 on a perfectly
+#            smooth rank-2/3 tilt, which would fire everywhere; dropping a single
+#            node keeps the coarse rule in its asymptotic regime: ≤ 1e-1 on the
+#            smooth cases, ≥ 1.2 on thin shells)
+#
+# Calibration (the rank-1/rank-2/rank-3 detector tests in
+# test/quad_diagnostics.jl + test/robust_adaptive_rankd.jl): on the CONVERGED
+# fixed points of the whole suite (logit / Poisson GLMs at k = 20 and 40, smooth
+# rank-2/3 factors, gas models) the disagreement is ≤ 1e-4 (rank 1) and ≤ 1e-1
+# (rank 2/3, dominated by the coarse rule's own error at k = 7-11); on thin-shell
+# wall factors it is 0.3-12. `_SHAPE_TOL = 0.3` sits between them with a ≥ 3×
+# margin on BOTH sides, so well-resolved smooth factors never pay for the ladder.
+# ===========================================================================
+
+# disagreement threshold (log-normalizer / cavity-sd / cavity-variance units)
+const _SHAPE_TOL = 0.3
+
+"""
+    _shape_rule(qr::QuadRule, rank1::Bool) -> Union{Nothing,QuadRule}
+
+Companion rule of the [`robust=:adaptive`](@ref ep) SHAPE-mismatch cross-check:
+the same Gauss–Hermite family, `max(4, k÷2)` nodes per dimension for rank-1
+sites (`rank1 = true`) and `max(4, k-1)` for rank ≥ 2 (see the block comment
+above for the calibration). `nothing` for a sparse grid (`qr.grid !== nothing`),
+where a coarser companion is not defined cheaply — the concentration triggers
+still apply there.
+"""
+_shape_rule(qr::QuadRule, rank1::Bool) =
+    qr.grid === nothing ? QuadRule(rank1 ? max(4, degree(qr) ÷ 2) : max(4, degree(qr) - 1)) : nothing
+
+# max relative disagreement of two moment computations of the SAME tilted
+# density, in scale-free units: |Δlz|, |Δμ|/sd_cav and |Δσ²|/var_cav
+@inline function _shape_disagreement(lza::Real, μa::AbstractVector, Σa::AbstractMatrix,
+                                     lzb::Real, μb::AbstractVector, Σb::AbstractMatrix,
+                                     S::AbstractMatrix)
+    isfinite(lzb) || return Inf              # the coarse rule lost the integrand
+    d = length(μa)
+    sc = 0.0
+    @inbounds for k in 1:d
+        sc += S[k, k]
+    end
+    sc = sc / max(d, 1)                      # mean cavity variance = natural scale
+    dμ = 0.0; dσ = 0.0
+    @inbounds for k in 1:d
+        t = abs(μa[k] - μb[k])
+        t > dμ && (dμ = t)
+        for l in 1:d
+            t = abs(Σa[k, l] - Σb[k, l])
+            t > dσ && (dσ = t)
+        end
+    end
+    inv_scale = 1 / max(sc, 1e-300)
+    return max(abs(lza - lzb), dμ * sqrt(inv_scale), dσ * inv_scale)
+end
+
+"""
+    _shape_mismatch_1d(lik, y, m1, s2, qrc, lzt, μt, σ2t, power) -> Bool
+
+Rank-1 SHAPE-mismatch check (DECONV_EP.md §8): recompute the tilted moments of
+the same cavity with the coarse companion rule `qrc` ([`_shape_rule`](@ref))
+and compare against the moments `(lzt, μt, σ2t)` the main rule produced — the
+`robust=:adaptive` generalization of the rank-1 `moment_disagreement`
+cross-check. `qrc === nothing` disables the check (sparse grid / mode off).
+"""
+function _shape_mismatch_1d(lik::Likelihood, y, m1::Real, s2::Real, qrc::Union{Nothing,QuadRule},
+                            lzt::Real, μt::Real, σ2t::Real, power::Float64)
+    qrc === nothing && return false
+    lzb, μb, σ2b = _tilted_moments_scalar_diag(lik, y, m1, s2, qrc, false, power)[1:3]
+    d = _shape_disagreement(lzt, [μt], reshape([σ2t], 1, 1), lzb, [μb], reshape([σ2b], 1, 1),
+                            reshape([s2], 1, 1))
+    return d > _SHAPE_TOL
+end
+
+"""
+    _shape_mismatch_d(lik, y, m, S, qrc, lzt, μt, Σt, power) -> Bool
+
+Rank-`d` SHAPE-mismatch check (DECONV_EP.md §8): the tensor-grid counterpart of
+[`_shape_mismatch_1d`](@ref) for `robust=:adaptive` rank-2/3 sites — recompute
+the rank-`d` tilted moments with the coarse companion rule and compare
+log-normalizer, tilted mean and tilted covariance against the main rule's.
+"""
+function _shape_mismatch_d(lik::Likelihood, y, m::AbstractVector, S::AbstractMatrix,
+                           qrc::Union{Nothing,QuadRule}, lzt::Real, μt::AbstractVector,
+                           Σt::AbstractMatrix, power::Float64)
+    qrc === nothing && return false
+    d = length(m)
+    t = _tilted_quad_diag(Val(d), lik, y, m, S, qrc, false, power)
+    dd = _shape_disagreement(lzt, μt, Σt, t.lz, t.μ, Matrix(t.Σ), S)
+    return dd > _SHAPE_TOL
+end
+
 # log of the tilted integrand incl. the cavity normaliser:
 #   g(η) = α·log_dens(lik, η, y) − (η−m)²/(2s2) − ½log(2π s2)
 _tilted_g(lik::Likelihood, y, m::Real, s2::Real, power::Float64, η::Real) =

@@ -60,7 +60,16 @@ function _fit_batchws!(w::BatchWS{T}, p::Int, B::Int) where T
     nth = Threads.maxthreadid()
     if length(w.Sas) < nth
         resize!(w.Sas, nth)
-        fill!(w.Sas, T[])
+        # NB: one FRESH buffer per slot — `fill!(w.Sas, T[])` would put THE
+        # SAME vector in every slot, so all threads would share one Σa
+        # buffer: a data race in the threaded batch compute (racy Σa →
+        # spurious degenerate-cavity markers → per-batch sync!+serial retry)
+        # that also collapses the threaded compute to ~3× the serial cost
+        # (cache-line ping-pong). Verified on the n=4000, p=500 GLM: batch=128
+        # 0.81× → 5.8× vs sequential, alloc 2.9 GB → 144 MB per fit.
+        for k in eachindex(w.Sas)
+            w.Sas[k] = T[]
+        end
     end
     for k in eachindex(w.Sas)
         length(w.Sas[k]) < p && resize!(w.Sas[k], p)
@@ -96,6 +105,26 @@ mutable struct EPWorkspace{T}
     drift0 :: T           # post-sync roundoff floor of the ΣQ = I probe (adaptive resync)
     ups :: Vector{NamedTuple{(:δq, :δr, :lz, :δs, :sa2), Tuple{T,T,T,T,T}}}  # per-site proposals (threaded cache sweep)
     bws :: BatchWS{T}     # reusable buffers for the mini-batch sweep (ups, A, δq, δr, apply_sites! temps)
+    # --- per-cycle state-health guard (DECONV_EP.md §7) ----------------------
+    # Per-site companion rules for the robust=:adaptive SHAPE-mismatch
+    # cross-check (DECONV_EP.md §8), aligned with the per-site rules of the fit:
+    # `qrcs` for rank-1 sites (k÷2 nodes per dimension), `qrds` for rank ≥ 2
+    # (k-1 nodes per dimension). Built ONCE PER FIT by `_prep_shape_rule!` (they
+    # only depend on the resolved rules and the robust mode), so the per-site
+    # check costs no rule construction and is safe to read from the threaded
+    # batch compute. Both EMPTY when the mode is off — that is the "no shape
+    # check" signal; an individual entry is `nothing` when that site has no
+    # cheap companion (sparse grid). The small `Union{Nothing,QuadRule}` lives
+    # only here and in the local `_qrc_at` / `_qrd_at` reads (union-split).
+    qrcs :: Vector{Union{Nothing,QuadRule}}
+    qrds :: Vector{Union{Nothing,QuadRule}}
+    # Cycle-start snapshot of the site parameters, for the rollback of a
+    # REJECTED cycle (`_snapshot_sites!` / `_restore_sites!`): O(Σ d²) = O(p)
+    # for rank-1 sites per cycle, allocated once and reused.
+    snapQi :: Vector{Matrix{T}}
+    snapRi :: Vector{Vector{T}}
+    snaplogz :: Vector{T}
+    snaplogZi :: Vector{T}
 end
 
 """
@@ -108,6 +137,10 @@ a full `Q`, `SparseState` for a sparse `Q0`). Constructed empty; run `fit!`
 (or `ep`) to converge. The `backend` keyword selects the state backend
 (`:auto` default; `:sparse` requires a sparse or `Diagonal` `Q0` — a dense
 `Q0` with `backend=:sparse` throws an `ArgumentError`, use `:auto`/`:dense`).
+`qr` is the quadrature rule used by the site-initialisation pass and by every
+later `fit!` that does not override it: a single `QuadRule` (all sites) or a
+`Dict{Int,QuadRule}` keyed by site RANK (`size(A, 1)`), with the reserved key
+`0` as the fallback rule for ranks absent from the map — see [`ep`](@ref).
 `moments=:quadratic` selects the quadratic site moments
 (`cavity_quadratic_moments`, src/moments.jl: 2nd-order Taylor expansion of the
 log-tilted density at the cavity mean) for the site initialisation (any rank)
@@ -182,6 +215,12 @@ mutable struct EPApprox{T,M<:EPModel,S<:AbstractEPState}
     lastδ :: T    # final convergence residual of the last fit! call
     status :: Symbol  # :unfit | :converged | :maxcycles | :spurious | :diverged — set by fit!
     ws :: EPWorkspace{T}   # preallocated buffers for the fit! hot path (perf_alloc.md)
+    # Cycle rejections by the state-health guard in the LAST fit! (DECONV_EP.md
+    # §7): number of sweeps thrown away because the state exploded / lost PD,
+    # each rolled back to the cycle-start site parameters and retried with
+    # stronger damping. 0 ⇒ the guard never fired (healthy fit, unchanged
+    # trajectory). > 0 with a converged status ⇒ the guard rescued the fit.
+    nreject :: Int
 end
 
 # compat: G.Q, G.Σ, G.μ, G.r forward to the state (read-only use)
@@ -269,7 +308,8 @@ nsites(G::EPApprox) = nsites(G.model)
 
 function Base.show(io::IO, G::EPApprox)
     deg = G.ndegenerate > 0 ? ", ndegenerate=$(G.ndegenerate)" : ""
-    print(io, "EPApprox in dim $(dim(G)) with $(nsites(G)) sites, lastδ=$(G.lastδ), status=$(G.status)$deg, state: ")
+    rej = G.nreject > 0 ? ", nreject=$(G.nreject)" : ""
+    print(io, "EPApprox in dim $(dim(G)) with $(nsites(G)) sites, lastδ=$(G.lastδ), status=$(G.status)$deg$rej, state: ")
     show(io, G.state)   # compact one-line show of the state backend (src/state.jl)
 end
 
@@ -408,6 +448,91 @@ _check_init(init::Symbol) =
         "Hessian of the site log-likelihood at the cavity mean, i.e. one " *
         "cavity_quadratic_moments pass at init), got :$init"))
 
+# --- per-site / per-rank quadrature rules (DECONV_EP.md §2) -----------------
+# `qr` may be either
+#   * a single `QuadRule` — every site uses it (rank-generic GH/trap rules are
+#     tensored on demand, so this is the historical behaviour), or
+#   * a `Dict{Int,QuadRule}` keyed by site RANK (`rank = size(A, 1)`, the number
+#     of rows of the site's projection matrix), which lets a mixed-rank model
+#     give e.g. its rank-2 data sites a rich rule (`QuadRule(40)`) and its rank-4
+#     repulsion walls a sparse grid (`smolyak_rule(level, 4)`). The reserved key
+#     `0` is the FALLBACK rule for ranks absent from the map; if a rank is
+#     missing and there is no key 0, resolution throws a descriptive
+#     `ArgumentError` (silently using someone else's rule would be a bug).
+# A SPARSE grid (`qr.grid !== nothing`) is rank-specific (`d × npts` nodes), so
+# resolution validates `size(grid, 1) == rank` of every site it is applied to.
+#
+# Resolution happens ONCE per fit into a `Vector{QuadRule}` with one (shared)
+# rule reference per site — `O(nsites)` and type-stable (`Dict{Int,QuadRule}`
+# lookups infer to `QuadRule`), while everything downstream keeps its concrete
+# `qr::QuadRule` signature: the hot path is untouched, so a scalar `qr` behaves
+# bit-identically to previous versions.
+
+"""
+    _resolve_rules(qr, M::EPModel) -> Vector{QuadRule}
+
+Per-site quadrature rules of `M`: one entry per site, from either a single
+`QuadRule` (all sites) or a `Dict{Int,QuadRule}` keyed by site rank (`0` = the
+fallback rule). Validates rank-specific sparse grids and throws a descriptive
+`ArgumentError` when a rank has neither an entry nor a fallback.
+"""
+_resolve_rules(qr::QuadRule, M::EPModel) = fill(qr, nsites(M))
+
+# --- per-site fractional-EP power -------------------------------------------
+# `power` may be a single Real (α for every site — the historical behaviour,
+# bit-identical) or an `AbstractVector{<:Real}` with ONE entry per site:
+# fractional EP (Seeger 2008, §3.5) with a different α per factor, e.g. α = 1
+# on the Gaussian factors and α < 1 on the sharp ones. Resolved ONCE per fit
+# into a `Vector{Float64}` (exactly like the per-site rules), so the sweeps
+# index it directly and every downstream `power` argument stays a Float64.
+_resolve_powers(p::Real, n::Int) = fill(Float64(p), n)
+function _resolve_powers(p::AbstractVector{<:Real}, n::Int)
+    length(p) == n || throw(ArgumentError(
+        "power: a per-site power vector must have one entry per site " *
+        "(nsites = $n), got $(length(p)) entries"))
+    for (i, x) in enumerate(p)
+        (isfinite(x) && x > 0) || throw(ArgumentError(
+            "power: per-site powers must be finite and > 0 (fractional EP removes the " *
+            "fraction α of the site from the cavity), but power[$i] = $x"))
+    end
+    return Float64.(p)
+end
+
+# all sites at α = 1 ⇒ the fused power == 1 hot paths are valid
+_all_one(powers::Vector{Float64}) = all(p -> p == 1.0, powers)
+
+# anything else that looks like a map gets a descriptive error instead of a
+# MethodError (a `Dict{Int,Any}` of rules is the likely mistake)
+_resolve_rules(qr::AbstractDict, M::EPModel) = throw(ArgumentError(
+    "qr: a quadrature-rule map must be an AbstractDict{Int,QuadRule} keyed by site rank " *
+    "(the reserved key 0 is the fallback rule), got a $(typeof(qr)) — e.g. " *
+    "Dict(2 => QuadRule(40), 4 => smolyak_rule(5, 4))."))
+
+function _resolve_rules(qr::AbstractDict{Int,<:QuadRule}, M::EPModel)
+    out = Vector{QuadRule}(undef, nsites(M))
+    fallback = get(qr, 0, nothing)
+    havemap = isempty(qr) ? "the map is empty" : "the map has rank(s) $(sort!([k for k in keys(qr) if k != 0]))"
+    for (i, s) in enumerate(M.sites)
+        d = size(s.A, 1)
+        r = get(qr, d, nothing)
+        if r === nothing
+            r = fallback
+            r === nothing && throw(ArgumentError(
+                "qr: no rule for site $i of rank $d, and no fallback (key 0) — $havemap. " *
+                "Add a rule for rank $d, a fallback under key 0, or pass a single QuadRule."))
+        end
+        if r.grid !== nothing && size(r.grid, 1) != d
+            throw(ArgumentError(
+                "qr: the rule for rank $d has a SPARSE grid with $(size(r.grid, 1)) rows, but " *
+                "site $i has rank $d — a sparse grid is rank-specific (d × npts nodes in " *
+                "standard-normal coordinates); build it with smolyak_rule(level, $d), or use a " *
+                "rank-generic Gauss-Hermite / trap rule for this entry."))
+        end
+        out[i] = r
+    end
+    return out
+end
+
 # Allocate the EPApprox shell (state + workspace + empty site parameters)
 # WITHOUT running the site init — used by `warm_start` (src/regpath.jl) to
 # transplant the site parameters of a (converged) approximation onto a new
@@ -422,14 +547,18 @@ function _alloc_approx(M::EPModel, ::Type{T}, backend::Symbol, init::Symbol=:par
                           Vector{Matrix{T}}(undef, n)
     ri = init === :zero ? [zeros(T, size(s.A, 1)) for s in M.sites] :
                           Vector{Vector{T}}(undef, n)
-    ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, zero(T), [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}())
+    ws = EPWorkspace{T}(zeros(T, dim(st)), zeros(T, dim(st)), zeros(T, n), zeros(T, n), zeros(T, n), ones(T, dim(st)), false, zero(T), [(δq=zero(T), δr=zero(T), lz=zero(T), δs=zero(T), sa2=zero(T)) for _ in 1:n], BatchWS{T}(),
+                        Union{Nothing,QuadRule}[], Union{Nothing,QuadRule}[],
+                        Vector{Matrix{T}}(), Vector{Vector{T}}(), T[], T[])
     logZ0 = T(_base_logZ0_val(M.Q0, M.r0))   # cached: log_ml is O(p) (perf_gap.md §7.4); sparse Q0 via CHOLMOD, not densified; PSD-singular Q0 → pseudo-determinant convention (src/intrinsic.jl)
     return EPApprox{T,typeof(M),typeof(st)}(M, st, Qi, ri, zeros(T, n), zeros(T, n),
-        fill(T(NaN), n), falses(n), 0, 0, logZ0, T(Inf), :unfit, ws)
+        fill(T(NaN), n), falses(n), 0, 0, logZ0, T(Inf), :unfit, ws, 0)
 end
 
-function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power::Float64=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature, init::Symbol=:parallel)
+function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, power=1.0, backend::Symbol=:auto, moments::Symbol=:quadrature, init::Symbol=:parallel)
     _check_init(init)
+    qrs = _resolve_rules(qr, M)      # per-site rules, resolved once (DECONV_EP.md §2)
+    powers = _resolve_powers(power, nsites(M))   # per-site α, resolved once
     G = _alloc_approx(M, T, backend, init)
     st = G.state
     # function barrier: inside _init_sites! the state is concretely typed
@@ -447,7 +576,7 @@ function EPApprox(M::EPModel; qr=QuadRule(20), T=Float64, stein::Bool=false, pow
         freeze!(st)
     end
     q0_pd = _Q0_is_pd(M.Q0)          # computed once, shared with _init_sites! (drop guard)
-    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments, q0_pd; init=init)
+    _init_sites!(st, M, qrs, stein, powers, G.Qi, G.ri, G.ws, T, moments, q0_pd; init=init)
     if st isa SparseState
         thaw!(st)                    # folds all init updates in: one refactor
         st.jacobi = false
@@ -505,7 +634,7 @@ function _init_update_dropped!(M::EPModel, i::Int, s::Float64, singular_Q0::Bool
     return nothing
 end
 
-function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Float64, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature, q0_pd::Union{Bool,Nothing}=nothing; init::Symbol=:parallel) where {ST<:AbstractEPState, T}
+function _init_sites!(st::ST, M::EPModel, qrs::Vector{QuadRule}, stein::Bool, powers::Vector{Float64}, Qi, ri, ws::EPWorkspace, ::Type{T}, moments::Symbol=:quadrature, q0_pd::Union{Bool,Nothing}=nothing; init::Symbol=:parallel) where {ST<:AbstractEPState, T}
     _check_init(init)
     # init=:zero — Qi/ri stay zero (allocated zero-filled by _alloc_approx) and
     # the state stays at the bare base measure; nothing to apply
@@ -526,6 +655,8 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
         s = M.sites[i]
         A = s.A
         d = size(A, 1)
+        qr = qrs[i]                    # per-site rule (per-rank map, DECONV_EP.md §2)
+        pw = powers[i]                 # per-site fractional-EP α
         off = s.offset                 # η = A*x + off; site params live in ξ = A*x space
         if d == 1
             # scalar init at the fixed unit cavity (m=0, S=I) in ξ-space, i.e.
@@ -535,8 +666,8 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
             # Qp-Λc = clamp(Qp-1, 0, Inf)) but without per-site small matrices
             # and 1×1 eigen decompositions (perf_alloc.md §2)
             _, μt, σ2t = moms === :quadratic ?
-                _quadratic_moments_scalar(s.lik, s.y, off, one(T), power) :
-                _tilted_moments_scalar(s.lik, s.y, off, one(T), qr, stein, power)
+                _quadratic_moments_scalar(s.lik, s.y, off, one(T), pw) :
+                _tilted_moments_scalar(s.lik, s.y, off, one(T), qr, stein, pw)
             Qp = 1 / max(σ2t, 1e-12)
             rp = Qp * (μt - off)       # back to ξ-space: μt is the η-space tilted mean
             qi = max(Qp - 1, zero(T))
@@ -563,8 +694,8 @@ function _init_sites!(st::ST, M::EPModel, qr::QuadRule, stein::Bool, power::Floa
             S = Symmetric(Matrix{T}(I, d, d))   # fixed unit cavity in ξ-space ...
             mv = zeros(T, d)                    # ... at m = 0 (η-space mean = off)
             z, lzt, μt, Σt = moms === :quadratic ?
-                cavity_quadratic_moments(s.lik, s.y, mv .+ off, S; power=power) :
-                tilted_moments(s.lik, s.y, mv .+ off, S, qr, stein=stein, power=power)
+                cavity_quadratic_moments(s.lik, s.y, mv .+ off, S; power=pw) :
+                tilted_moments(s.lik, s.y, mv .+ off, S, qr, stein=stein, power=pw)
             Λc = pd_inv(S)
             λc = Λc * mv
             Qp = pd_inv(Symmetric(Σt))
@@ -590,10 +721,12 @@ end
 # NO-OP — the sites keep the initialisation the constructor applied, so the
 # default fit! is bit-identical to previous versions. Used by
 # `fit!(G; init=:zero)` / `fit!(G; init=:quadratic)`.
-function _reinit_sites!(G::EPApprox; init::Symbol, qr::QuadRule, stein::Bool, power::Float64, moments::Symbol)
+function _reinit_sites!(G::EPApprox; init::Symbol, qr, stein::Bool, power, moments::Symbol)
     _check_init(init)
     init === :parallel && return G
     M = G.model
+    qrs = _resolve_rules(qr, M)
+    powers = _resolve_powers(power, nsites(M))
     st = G.state
     T = eltype(G.logz)
     reset!(st, st.τ .* M.Q0, M.r0)
@@ -609,7 +742,7 @@ function _reinit_sites!(G::EPApprox; init::Symbol, qr::QuadRule, stein::Bool, po
         freeze!(st)
     end
     q0_pd = _Q0_is_pd(M.Q0)
-    _init_sites!(st, M, qr, stein, power, G.Qi, G.ri, G.ws, T, moments, q0_pd; init=init)
+    _init_sites!(st, M, qrs, stein, powers, G.Qi, G.ri, G.ws, T, moments, q0_pd; init=init)
     if st isa SparseState
         thaw!(st)                    # folds all init updates in: one refactor
         st.jacobi = false
@@ -777,6 +910,32 @@ function _robust_mode(r::Symbol)
     return r
 end
 
+# Prepare the coarse companion rule of the shape-mismatch cross-check
+# (DECONV_EP.md §8) once per sweep, so the per-site check in _hot1d_compute! /
+# _site_update_1d / _site_tilted_rankd costs no rule construction (and is safe
+# to read from the threaded batch compute: it is written before the sweep
+# starts, read-only afterwards). Outside robust=:adaptive — and for sparse
+# grids, where `_shape_rule` has no cheap coarse companion — it is cleared.
+function _prep_shape_rule!(ws::EPWorkspace, qrs::Vector{QuadRule}, rmode::Symbol)
+    if rmode === :adaptive
+        n = length(qrs)
+        length(ws.qrcs) == n || resize!(ws.qrcs, n)
+        length(ws.qrds) == n || resize!(ws.qrds, n)
+        @inbounds for i in 1:n
+            ws.qrcs[i] = _shape_rule(qrs[i], true)     # rank-1 companion: k÷2 nodes/dim
+            ws.qrds[i] = _shape_rule(qrs[i], false)    # rank ≥ 2 companion: k-1 nodes/dim
+        end
+    else
+        isempty(ws.qrcs) || empty!(ws.qrcs)
+        isempty(ws.qrds) || empty!(ws.qrds)
+    end
+    return nothing
+end
+
+# companion rule of site `i` (nothing when the shape check is off)
+@inline _qrc_at(ws::EPWorkspace, i::Int, ::Val{true}) = isempty(ws.qrcs) ? nothing : @inbounds ws.qrcs[i]
+@inline _qrd_at(ws::EPWorkspace, i::Int, ::Val{false}) = isempty(ws.qrds) ? nothing : @inbounds ws.qrds[i]
+
 # rank-1 fast path: scalar cavity arithmetic, no small-matrix allocations.
 # rmode=:trap: if the GH rule and the trapezoid rule disagree on the tilted
 # moments by more than robust_tol (under-resolved cavity: kinked/bounded/
@@ -788,7 +947,7 @@ end
 # moments of the 2nd-order Taylor expansion of the tilted log-density at the
 # CAVITY MEAN (cavity_quadratic_moments, src/moments.jl; site precision
 # −α·∇²log fᵢ(m), quasi-Newton), no quadrature involved.
-function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
+function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature, qrc::Union{Nothing,QuadRule}=nothing)
     s = G.model.sites[i]
     off = s.offset                   # η = a'x + off; tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
@@ -808,7 +967,8 @@ function _site_update_1d(G::EPApprox, i, qr::QuadRule, stein::Bool, power::Float
         tm = _tilted_moments_1d_diag(s.lik, s.y, m1 + off, s2, qr, stein, power)
         z, lzt, μt, Σt = (tm.z, tm.lz, tm.μ, tm.Σ)
         ess = tm.ess; from_nodes = true
-        if _gh_underresolved(tm.ess, tm.amax, tm.reff, tm.grange, degree(qr))
+        if _gh_underresolved(tm.ess, tm.amax, tm.reff, tm.grange, degree(qr)) ||
+           _shape_mismatch_1d(s.lik, s.y, m1 + off, s2, qrc, tm.lz, tm.μ[1], tm.Σ[1, 1], power)
             lzt, μt1, σ2t = _adaptive_fallback_1d(s.lik, s.y, m1 + off, s2, power)
             z, lzt, μt, Σt = (exp(lzt), lzt, [μt1], reshape([σ2t], 1, 1))
             from_nodes = false             # the ladder replaced the node moments
@@ -891,29 +1051,29 @@ end
 # in by fit! (precomputed once per fit! when all sites are rank-1).
 # Returns the proposed site-param change max(|dQ-Qi|, |dr-ri|) for the
 # convergence check.
-function _site_update_apply_1d!(G::EPApprox, i, a::AV, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64) where AV<:AbstractVector
+function _site_update_apply_1d!(G::EPApprox, i, a::AV, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, qrc::Union{Nothing,QuadRule}=nothing) where AV<:AbstractVector
     # function barrier: G.state is abstractly typed (AbstractEPState field), so
     # the body is dispatched on the concrete state type — inside _hot1d! every
     # state access is statically typed and nothing boxes (perf_alloc.md §3)
-    _hot1d!(G, i, a, G.state, qr, stein, damp, rmode, robust_tol)
+    _hot1d!(G, i, a, G.state, qr, stein, damp, rmode, robust_tol, false, false, qrc)
 end
 
 # state-passing variant: when the caller already holds the state in a
 # concretely-typed local (fit! → _fit_impl! barrier), the call below is a
 # static dispatch and allocates nothing (perf_alloc.md §3)
-function _site_update_apply_1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
-    _hot1d!(G, i, a, st, qr, stein, damp, rmode, robust_tol, use_cache)
+function _site_update_apply_1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false, qrc::Union{Nothing,QuadRule}=nothing) where {AV<:AbstractVector, ST<:AbstractEPState}
+    _hot1d!(G, i, a, st, qr, stein, damp, rmode, robust_tol, use_cache, false, qrc)
 end
 
-function _hot1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
-    δq, δr, lz, δs, sa2 = _hot1d_compute!(G, i, a, st, qr, stein, damp, rmode, robust_tol, use_cache, want_ess)
+function _hot1d!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false, qrc::Union{Nothing,QuadRule}=nothing) where {AV<:AbstractVector, ST<:AbstractEPState}
+    δq, δr, lz, δs, sa2 = _hot1d_compute!(G, i, a, st, qr, stein, damp, rmode, robust_tol, use_cache, want_ess, nothing, false, qrc)
     _hot1d_apply!(G, i, a, st, δq, δr, lz, sa2, use_cache)
     return δs
 end
 
 # compute part of the rank-1 hot path: read-only w.r.t. the state and the
 # marginal cache (safe to thread in cache mode); returns the damped proposal
-function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false, Sabuf=nothing, nosync::Bool=false) where {AV<:AbstractVector, ST<:AbstractEPState}
+function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, use_cache::Bool=false, want_ess::Bool=false, Sabuf=nothing, nosync::Bool=false, qrc::Union{Nothing,QuadRule}=nothing) where {AV<:AbstractVector, ST<:AbstractEPState}
     s = G.model.sites[i]
     ws = G.ws
     off = s.offset                   # η = a'x + off: tilted moments at cavity mean m+off, same variance
@@ -988,7 +1148,8 @@ function _hot1d_compute!(G::EPApprox, i, a::AV, st::ST, qr::QuadRule, stein::Boo
         # anyway — the diagnostics cost ~nothing, no second quadrature)
         lzt, μt, σ2t, ess, amax, reff, grange = _tilted_moments_scalar_diag(s.lik, s.y, m1 + off, s2, qr, stein, 1.0)
         from_nodes = true
-        if _gh_underresolved(ess, amax, reff, grange, degree(qr))
+        if _gh_underresolved(ess, amax, reff, grange, degree(qr)) ||
+           _shape_mismatch_1d(s.lik, s.y, m1 + off, s2, qrc, lzt, μt, σ2t, 1.0)
             # cheap adaptive ladder: quadgk / mode-centered grid / quadratic
             # moments — tens of log_dens evals instead of a 3201-node trap
             lzt, μt, σ2t = _adaptive_fallback_1d(s.lik, s.y, m1 + off, s2, 1.0)
@@ -1087,7 +1248,8 @@ end
 # tensor / Smolyak quadrature IS the rule, the diagnostic variant
 # `_tilted_quad_diag` is called instead of `tilted_moments`: the values are
 # identical (`_tilted_quad` delegates to it) and the node statistics are free.
-function _site_tilted_rankd(lik, y, m, S, qr::QuadRule, stein::Bool, power::Float64, rmode::Symbol, moments::Symbol)
+function _site_tilted_rankd(lik, y, m, S, qr::QuadRule, stein::Bool, power::Float64, rmode::Symbol, moments::Symbol,
+                            qrc::Union{Nothing,QuadRule}=nothing)
     d = length(m)
     if moments === :quadratic
         t = _concrete_tm(cavity_quadratic_moments(lik, y, m, S; power=power))
@@ -1099,7 +1261,8 @@ function _site_tilted_rankd(lik, y, m, S, qr::QuadRule, stein::Bool, power::Floa
         if adaptive
             k1 = qr.grid === nothing ? length(qr.x) : length(qr.w)
             npts = qr.grid === nothing ? k1^d : length(qr.w)
-            if _gh_underresolved_d(t.ess, t.amax, t.reff, t.grange, k1, npts, d)
+            if _gh_underresolved_d(t.ess, t.amax, t.reff, t.grange, k1, npts, d) ||
+               _shape_mismatch_d(lik, y, m, S, qrc, t.lz, t.μ, t.Σ, power)
                 lz, μ, Σ = _adaptive_fallback_d(lik, y, m, S, power)
                 return (z=exp(lz), lz=Float64(lz), μ=Vector{Float64}(μ), Σ=Matrix{Float64}(Σ),
                         ess=Float64(t.ess), nodes=false)
@@ -1115,12 +1278,14 @@ end
 function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Float64=1.0, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, moments::Symbol=:quadrature)
     rmode = _robust_mode(robust)
     if size(G.model.sites[i].A, 1) == 1
-        return _site_update_1d(G, i, qr, stein, power, rmode, robust_tol, moments)
+        return _site_update_1d(G, i, qr, stein, power, rmode, robust_tol, moments,
+                               _qrc_at(G.ws, i, Val(true)))
     end
     s = G.model.sites[i]
     off = s.offset                   # η = A*x + off: tilted moments at cavity mean m+off (same variance)
     cv = cavity(G, i, power)
-    tm = _site_tilted_rankd(s.lik, s.y, cv.m .+ off, cv.S, qr, stein, power, rmode, moments)
+    tm = _site_tilted_rankd(s.lik, s.y, cv.m .+ off, cv.S, qr, stein, power, rmode, moments,
+                            _qrd_at(G.ws, i, Val(false)))
     z, lzt, μt, Σt = tm.z, tm.lz, tm.μ, tm.Σ
     if !isfinite(lzt) || !all(isfinite, μt) || !all(isfinite, Σt) || !all(isfinite, cv.m) || !all(isfinite, cv.S)
         # degenerate quadrature / drifted state: no-op site update (dQ = dr = 0,
@@ -1152,7 +1317,8 @@ function site_update(G::EPApprox, i, qr::QuadRule; stein::Bool=false, power::Flo
         lz = lzt + safe_log_partition(Λc, λc) - safe_log_partition(Qp, rp)
     else
         cv1 = cavity(G, i, 1.0)
-        _, lzt1, μt1, Σt1 = _site_tilted_rankd(s.lik, s.y, cv1.m .+ off, cv1.S, qr, stein, 1.0, rmode, :quadrature)
+        _, lzt1, μt1, Σt1 = _site_tilted_rankd(s.lik, s.y, cv1.m .+ off, cv1.S, qr, stein, 1.0, rmode, :quadrature,
+                                              _qrd_at(G.ws, i, Val(false)))
         Qp1 = pd_inv(Symmetric(Σt1))
         rp1 = Qp1 * (μt1 .- off)
         Λc1 = pd_inv(Symmetric(cv1.S))
@@ -1176,7 +1342,7 @@ end
 # with fallback to per-site update_site! (PD backtracking) when the combined
 # K is not PD. Other backends: per-site applies (CholeskyState's
 # lowrankupdate! is rank-1 only; SparseState refactors once per batch already).
-function _apply_batch!(G::EPApprox, st::DenseState, avs, b0::Int, b1::Int, ups, damp::Float64, power::Float64)
+function _apply_batch!(G::EPApprox, st::DenseState, avs, b0::Int, b1::Int, ups, damp::Float64, powers::Vector{Float64})
     blen = b1 - b0 + 1
     if avs !== nothing && blen >= 8
         p = dim(st)
@@ -1187,8 +1353,9 @@ function _apply_batch!(G::EPApprox, st::DenseState, avs, b0::Int, b1::Int, ups, 
         for k in 1:blen
             i = b0 + k - 1
             A[:, k] .= avs[i]
-            δq[k] = damp * (ups[k].dQ[1, 1] - power * G.Qi[i][1, 1])
-            δr[k] = damp * (ups[k].dr[1] - power * G.ri[i][1])
+            pw = powers[i]
+            δq[k] = damp * (ups[k].dQ[1, 1] - pw * G.Qi[i][1, 1])
+            δr[k] = damp * (ups[k].dr[1] - pw * G.ri[i][1])
         end
         applied = apply_sites!(st, A, δq, δr; w=w)
         if applied !== nothing
@@ -1204,7 +1371,7 @@ function _apply_batch!(G::EPApprox, st::DenseState, avs, b0::Int, b1::Int, ups, 
     end
     for k in 1:blen
         i = b0 + k - 1
-        update_site!(G, i, ups[k].dQ, ups[k].dr, ups[k].lz, damp, power)
+        update_site!(G, i, ups[k].dQ, ups[k].dr, ups[k].lz, damp, powers[i])
     end
     return
 end
@@ -1260,10 +1427,10 @@ function _apply_batch_hot!(G::EPApprox, st::AbstractEPState, avs, b0::Int, b1::I
     return
 end
 
-function _apply_batch!(G::EPApprox, st::AbstractEPState, avs, b0::Int, b1::Int, ups, damp::Float64, power::Float64)
+function _apply_batch!(G::EPApprox, st::AbstractEPState, avs, b0::Int, b1::Int, ups, damp::Float64, powers::Vector{Float64})
     for k in 1:(b1 - b0 + 1)
         i = b0 + k - 1
-        update_site!(G, i, ups[k].dQ, ups[k].dr, ups[k].lz, damp, power)
+        update_site!(G, i, ups[k].dQ, ups[k].dr, ups[k].lz, damp, powers[i])
     end
     return
 end
@@ -1319,7 +1486,9 @@ uses Stein/autodiff moments for rank-1
 sites, `power=α` is fractional EP (target unchanged), `resync` is the
 *maximum* interval (in cycles) between exact state resyncs from `Q` (Woodbury
 drift; on the dense backend an adaptive ΣQ = I probe resyncs earlier when the
-drift monitor fires), `robust` selects
+drift monitor fires), `qr` is the per-site quadrature rule: a single
+`QuadRule` (all sites) or a `Dict{Int,QuadRule}` keyed by site rank, with the
+reserved key `0` as the fallback rule — see [`ep`](@ref). `robust` selects
 the robust integration mode for quadrature sites, rank 1 and rank d = 2, 3
 alike (see [`ep`](@ref)):
 `false`/`:off` = none (default), `true`/`:trap` = recompute with
@@ -1350,7 +1519,7 @@ convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
 loop; the non-convergence warning is always printed, regardless of
 `verbose`.
 """
-function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, init::Symbol=:parallel, verbose::Bool=true)
+function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, init::Symbol=:parallel, guard::Union{Bool,Symbol}=:auto, verbose::Bool=true)
     # re-init hook (no-op for the default init=:parallel — bit-identical to
     # previous versions, which never touched the sites in fit!)
     _reinit_sites!(G; init=init, qr=qr, stein=stein, power=power, moments=moments)
@@ -1358,7 +1527,7 @@ function fit!(G::EPApprox; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, st
     # fit! call instead of one per site — inside _fit_impl! the state local is
     # statically typed, so the hot path allocates nothing per site
     # (perf_alloc.md §3)
-    return _fit_impl!(G, G.state; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, rmode=_robust_mode(robust), robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
+    return _fit_impl!(G, G.state; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, rmode=_robust_mode(robust), robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, guard=_guard_mode(guard), verbose=verbose)
 end
 
 # Fill the per-site marginal cache (m_i, s_i) = (a_i'μ, a_i'Σa_i) from the
@@ -1582,6 +1751,179 @@ function _drift_residual(st::CholeskyState, G::EPApprox, avs, ws::EPWorkspace, c
     return sqrt(s) / max(maximum(abs, qFv), maximum(abs, qev), 1e-300)
 end
 
+# --- cycle-level state-health guard (DECONV_EP.md §7) ----------------------
+# On genuinely nasty models (hard walls, sharp deconvolution ladders) a single
+# undamped sweep can walk the state through values the Woodbury/Cholesky
+# bookkeeping cannot survive: the marginal variances a'Σa go negative (the
+# state lost PD in a site direction, the site update silently becomes a no-op)
+# or the magnitude runs away (δ ~ 1e16, |μ| ~ 1e29 with the site parameters
+# still small — the state is finite but meaningless). EP then either recovers
+# by luck or produces garbage, silently. The guard makes that visible and
+# recoverable:
+#
+#   * at the START of a cycle the site natural parameters (Qi, ri, logz, logZi)
+#     are snapshotted — the sites are the EXACT accumulators of Q, r, so this is
+#     all the state we need to rebuild from (O(Σ d²) = O(p) for rank-1 sites);
+#   * a sweep is left UNTOUCHED and costs nothing extra while the state is fine
+#     (the health probe is an O(p) scan of the maintained μ / diag Σ);
+#   * when the probe fires, the cycle is REJECTED: the site parameters are
+#     rolled back to the snapshot, the state is rebuilt exactly from them
+#     (Q = τ·Q0 + Σᵢ Aᵢ'QᵢAᵢ, r = r0 + Σᵢ Aᵢ'rᵢ) and the cycle is retried with
+#     HALF the damping (down to `_HEALTH_DAMP_MIN`) — the same
+#     roll-back-and-retry style as the degenerate-cavity resync in
+#     `_hot1d_compute!` / `_sweep_batch!`, at cycle granularity;
+#   * after `_HEALTH_MAXRETRY` rejections in one cycle, or once the per-fit
+#     budget `max(2, maxcycles ÷ 4)` is spent, the guard DISABLES itself and
+#     the fit continues exactly as the legacy code would (so a fit that used to
+#     recover by soldiering on still gets its chance) — with `G.nreject` ⇒ 0
+#     nothing of this ever ran.
+const _HEALTH_MAXRETRY = 2      # rejected attempts per cycle (before giving up on it)
+const _HEALTH_DAMP_MIN = 1e-3   # damping floor for the retries
+const _HEALTH_MU_GROWTH = 1e15  # |μ| runaway: × the fit's own reference magnitude
+const _HEALTH_VAR_GROWTH = 1e20 # diag Σ runaway: × the fit's own reference variance
+
+# Runaway REFERENCE of a fit: the magnitude the state legitimately lives at.
+# Scale-free by construction (every model has its own — the latte instances sit
+# at |μ| ~ 1e17), from the pieces that are cheap and backend-generic:
+#   * |μ| and diag Σ of the state at fit start (diag Σ only on the dense backend),
+#   * the posterior sd cache `ws.sd` (sqrt(diag Σ), fresh at fit entry for
+#     crit=:rel — and 1s otherwise),
+#   * the base-measure scale sqrt(p / min diag Q0) (an upper bound on the prior
+#     sd in the weakest direction), which keeps `init=:zero` — a fit that starts
+#     at μ = 0 — from looking like a runaway on its very first cycle.
+# `Inf` for a singular (intrinsic) Q0: the guard then only sees finiteness / PD
+# failures there, which is the safe direction.
+function _health_reference(G::EPApprox, st::AbstractEPState, ws::EPWorkspace)
+    μs, vs = _state_scale(st)
+    sd = 0.0
+    @inbounds for v in ws.sd
+        (isfinite(v) && v > sd) && (sd = v)
+    end
+    q0min = Inf
+    for v in diag(G.model.Q0)
+        (v > 0 && v < q0min) && (q0min = v)
+    end
+    base = (isfinite(q0min) && q0min > 0) ? sqrt(dim(st) / q0min) : Inf
+    refμ = max(μs, sd, base, 1e-8)
+    refvar = max(vs, refμ^2, 1e-8)
+    return refμ, refvar
+end
+
+# magnitude scale of the state, O(p): (max |μ|, max diag Σ). The variance part
+# is only maintained on the dense backend (Σ is explicit there); the other
+# backends report 0, i.e. only the mean runaway is checked.
+function _state_scale(st::DenseState)
+    μs = 0.0; vs = 0.0
+    @inbounds for i in eachindex(st.μ)
+        a = abs(st.μ[i]); a > μs && (μs = a)
+        v = abs(st.Σ[i, i]); v > vs && (vs = v)
+    end
+    return (μs, vs)
+end
+function _state_scale(st::AbstractEPState)
+    μs = 0.0
+    @inbounds for i in eachindex(st.μ)
+        a = abs(st.μ[i]); a > μs && (μs = a)
+    end
+    return (μs, 0.0)
+end
+
+# Is the state after a sweep still usable? O(p), no factorization, no solve.
+# Only UNAMBIGUOUS corruption rejects a cycle:
+#   :ok        — healthy (the sweep's work is kept)
+#   :nonfinite — non-finite residual / logdet Q / μ / diag Σ
+#   :runaway   — |μ| or diag Σ grew past `_HEALTH_MU_GROWTH` × the model's own
+#                reference magnitude (the δ ~ 1e16 explosion class of
+#                DECONV_EP.md §7 — deliberately lax, so pathological-but-intended
+#                trajectories such as the spurious all-included spike-and-slab
+#                collapse, whose |μ| ~ 1e12 is *documented* behaviour, are not
+#                touched: they reach their fixed point as before)
+# Weaker symptoms that the package already handles elsewhere deliberately do NOT
+# reject a cycle: a cavity a'Σa ≤ 0 (→ the site becomes a counted no-op, see
+# `G.site_degenerate` / `ndegenerate`) and a roundoff-negative diag(Σ) (→ clamped
+# in `_post_sd!`, and `safe_se` reports NaN) — rejecting those would rewrite the
+# trajectory of ill-conditioned-but-converging fits (measured: the spike-slab
+# collapse of test/spikeslab_spurious.jl, κ(Q) ~ 1e20 by design).
+function _state_health(G::EPApprox, st::AbstractEPState, ws::EPWorkspace{T}, δ::Real,
+                       refμ::Real, refvar::Real; strict::Bool=true) where T
+    isfinite(δ) || return :nonfinite
+    _sites_finite(G) || return :nonfinite       # the sites are the source of truth
+    strict || return :ok                        # non-finite states only
+    μs, vs = _state_scale(st)
+    μs > _HEALTH_MU_GROWTH * refμ && return :runaway
+    vs > _HEALTH_VAR_GROWTH * refvar && return :runaway
+    return :ok
+end
+
+# guard level: false/:off → no guard, true/:auto → reject on genuinely broken
+# (non-finite) states, :strict → also reject a finite-but-runaway magnitude.
+# `:auto` is the default because documented trajectories legitimately pass through
+# astronomically large finite states: the spurious all-included spike-and-slab
+# collapse (test/spikeslab_spurious.jl) visits |μ| ~ 1e23 before it settles, and
+# only `:auto` keeps that (pre-existing, documented) behaviour bit-identical.
+_guard_mode(g::Bool) = g ? :auto : :off
+function _guard_mode(g::Symbol)
+    g === :off || g === :auto || g === :strict ||
+        throw(ArgumentError("guard must be a Bool or one of :off, :auto, :strict (got :$g)"))
+    return g
+end
+
+# Are the site natural parameters still finite? They are the exact accumulators of
+# (Q, r) — a non-finite Qi/ri means the approximation cannot be trusted at all,
+# whereas a transient non-finite μ / Σ (huge but PD states, elided and rebuilt by
+# the state backends) is a regime the package already handles and even documents
+# (the spurious all-included spike-and-slab collapse, test/spikeslab_spurious.jl,
+# runs through it and recovers). O(Σ d²) = O(p) for rank-1 sites.
+function _sites_finite(G::EPApprox)
+    @inbounds for i in eachindex(G.Qi)
+        all(isfinite, G.Qi[i]) || return false
+        all(isfinite, G.ri[i]) || return false
+    end
+    return true
+end
+
+# Cycle-start snapshot of the site parameters (the exact Q, r accumulators).
+# Grows the workspace buffers once; O(Σ d²) per cycle afterwards.
+function _snapshot_sites!(ws::EPWorkspace{T}, G::EPApprox) where T
+    n = nsites(G)
+    if length(ws.snapQi) < n
+        resize!(ws.snapQi, n)
+        resize!(ws.snapRi, n)
+        for i in 1:n
+            ws.snapQi[i] = similar(G.Qi[i])
+            ws.snapRi[i] = similar(G.ri[i])
+        end
+    end
+    length(ws.snaplogz) < n && (resize!(ws.snaplogz, n); resize!(ws.snaplogZi, n))
+    @inbounds for i in 1:n
+        copyto!(ws.snapQi[i], G.Qi[i])
+        copyto!(ws.snapRi[i], G.ri[i])
+    end
+    copyto!(ws.snaplogz, G.logz)
+    copyto!(ws.snaplogZi, G.logZi)
+    return nothing
+end
+
+# roll the site parameters back to the cycle-start snapshot
+function _restore_sites!(ws::EPWorkspace, G::EPApprox)
+    n = nsites(G)
+    @inbounds for i in 1:n
+        copyto!(G.Qi[i], ws.snapQi[i])
+        copyto!(G.ri[i], ws.snapRi[i])
+    end
+    copyto!(G.logz, ws.snaplogz)
+    copyto!(G.logZi, ws.snaplogZi)
+    return nothing
+end
+
+# Rebuild the state EXACTLY from the base measure and the site natural
+# parameters — `rebuild!(G)` (src/regpath.jl: Q = τ·Q0 + A'Q_bd·A, r = r0 + A'r
+# in stacked matmul form, all ranks and backends). That is the rollback target of
+# a rejected cycle: the sites are the exact accumulators of Q and r, so this
+# restores the cycle-start state to roundoff. Only runs on a rejection —
+# O(n·p²) dense / one SuiteSparse matmul chain sparse.
+_resync_from_sites!(st::AbstractEPState, G::EPApprox) = rebuild!(G)
+
 # --- per-cycle state maintenance, dispatched on the state type -------------
 # Generic (non-cache) backends: resync Σ = Q⁻¹, μ = Σr, logdetQ from Q every
 # `resync` cycles (Woodbury drift; the PD backtracking in apply_site! is only
@@ -1688,20 +2030,35 @@ end
 # moments=:quadratic bypasses the hot path (site_update → _site_update_1d →
 # cavity_quadratic_moments): it is a debugging/initialisation mode, not a
 # hot path.
-function _sweep_sequential!(G::EPApprox, st::AbstractEPState, avs, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
+function _sweep_sequential!(G::EPApprox, st::AbstractEPState, avs, qrs::Vector{QuadRule}, stein::Bool, damp::Float64, powers::Vector{Float64}, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
     δsite = 0.0
+    # the fused rank-1 hot path assumes power == 1 for EVERY site: with a
+    # per-site α vector it is only valid when all α == 1 (checked once, O(n))
+    all1 = _all_one(powers)
     for i in 1:nsites(G)
-        if size(G.model.sites[i].A, 1) == 1 && power == 1.0 && moments === :quadrature
+        qr = @inbounds qrs[i]                    # per-site rule (DECONV_EP.md §2)
+        if all1 && size(G.model.sites[i].A, 1) == 1 && moments === :quadrature
             a = avs === nothing ? _rowvec(G.model.sites[i].A) : avs[i]
-            δsite = max(δsite, _site_update_apply_1d!(G, i, a, st, qr, stein, damp, rmode, robust_tol))
+            δsite = max(δsite, _site_update_apply_1d!(G, i, a, st, qr, stein, damp, rmode, robust_tol,
+                                                     false, _qrc_at(G.ws, i, Val(true))))
         else
-            dQ, dr, lz = site_update(G, i, qr, stein=stein, power=power, robust=rmode, robust_tol=robust_tol, moments=moments)
-            δsite = max(δsite, maximum(abs.(dQ .- power .* G.Qi[i])), maximum(abs.(dr .- power .* G.ri[i])))
-            update_site!(G, i, dQ, dr, lz, damp, power)
+            pw = @inbounds powers[i]             # per-site fractional-EP α
+            dQ, dr, lz = site_update(G, i, qr, stein=stein, power=pw, robust=rmode, robust_tol=robust_tol, moments=moments)
+            δsite = max(δsite, maximum(abs.(dQ .- pw .* G.Qi[i])), maximum(abs.(dr .- pw .* G.ri[i])))
+            update_site!(G, i, dQ, dr, lz, damp, pw)
         end
     end
     _note_sweep_degeneracy!(G)       # ndegenerate / ndegenerate_total (DECONV_EP.md §5)
     return δsite
+end
+
+# scalar-rule convenience for manual sweeps (eval/ benchmarks, debugging): the
+# per-site rules are resolved from the model exactly like fit! does
+function _sweep_sequential!(G::EPApprox, st::AbstractEPState, avs, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
+    qrs = _resolve_rules(qr, G.model)
+    _prep_shape_rule!(G.ws, qrs, rmode)
+    return _sweep_sequential!(G, st, avs, qrs, stein, damp, _resolve_powers(power, nsites(G)),
+                              rmode, robust_tol, moments)
 end
 
 # mini-batch (block Gauss-Seidel): sites split into batches of size
@@ -1710,7 +2067,7 @@ end
 # batches' updates. B = n recovers full Jacobi, B = 1 sequential. Fixes the
 # stability of full Jacobi on GLMs (minibatch.md): B ~ sqrt(n)..n/8 at damp=1
 # converges where Jacobi does not, to the same fixed point.
-function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
+function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qrs::Vector{QuadRule}, stein::Bool, damp::Float64, powers::Vector{Float64}, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
     n = nsites(G)
     B = min(batch, n)
     δsite = 0.0
@@ -1720,7 +2077,7 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
     # sites at power=1 with row views, quadrature moments — 0 allocations per
     # site vs the generic site_update's ~KB (the generic path is kept for
     # rank-d sites, power≠1 and moments=:quadratic)
-    hot_ok = avs !== nothing && power == 1.0 && moments === :quadrature
+    hot_ok = avs !== nothing && _all_one(powers) && moments === :quadrature
     # thread the per-site compute only when there is enough work to amortize
     # the dispatch: blen ≥ 2·nthreads AND blen·p ≥ 64·10³ (at p=100, B=64 the
     # dispatch costs more than the threaded compute saves — perf_profile.md §1)
@@ -1740,24 +2097,27 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
                     # (sa2 = -1) instead of skipped: the batch is then resynced
                     # from Q and recomputed serially — the same resync-and-retry
                     # semantics as the sequential hot path, without the race.
-                    hups[k] = _hot1d_compute!(G, b0 + k - 1, avs[b0 + k - 1], st, qr,
+                    hups[k] = _hot1d_compute!(G, b0 + k - 1, avs[b0 + k - 1], st, qrs[b0 + k - 1],
                                               stein, damp, rmode, robust_tol,
-                                              false, false, Sas[Threads.threadid()], true)
+                                              false, false, Sas[Threads.threadid()], true,
+                                              _qrc_at(G.ws, b0 + k - 1, Val(true)))
                     hups[k].sa2 < 0 && (degen[] = true)
                 end
                 if degen[]
                     sync!(st)
                     for k in 1:blen
-                        hups[k] = _hot1d_compute!(G, b0 + k - 1, avs[b0 + k - 1], st, qr,
+                        hups[k] = _hot1d_compute!(G, b0 + k - 1, avs[b0 + k - 1], st, qrs[b0 + k - 1],
                                                   stein, damp, rmode, robust_tol,
-                                                  false, false, Sas[1], false)
+                                                  false, false, Sas[1], false,
+                                                  _qrc_at(G.ws, b0 + k - 1, Val(true)))
                     end
                 end
             else
                 for k in 1:blen
-                    hups[k] = _hot1d_compute!(G, b0 + k - 1, avs[b0 + k - 1], st, qr,
+                    hups[k] = _hot1d_compute!(G, b0 + k - 1, avs[b0 + k - 1], st, qrs[b0 + k - 1],
                                               stein, damp, rmode, robust_tol,
-                                              false, false, Sas[1], false)
+                                              false, false, Sas[1], false,
+                                              _qrc_at(G.ws, b0 + k - 1, Val(true)))
                 end
             end
             for k in 1:blen
@@ -1768,12 +2128,12 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
             ups = w.ups
             if thread_ok
                 Threads.@threads for k in 1:blen
-                    ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=rmode, robust_tol=robust_tol, moments=moments)
+                    ups[k] = site_update(G, b0 + k - 1, qrs[b0 + k - 1], stein=stein, power=powers[b0 + k - 1], robust=rmode, robust_tol=robust_tol, moments=moments)
                 end
             else
                 # small batch / small p: serial compute, threading overhead dominates
                 for k in 1:blen
-                    ups[k] = site_update(G, b0 + k - 1, qr, stein=stein, power=power, robust=rmode, robust_tol=robust_tol, moments=moments)
+                    ups[k] = site_update(G, b0 + k - 1, qrs[b0 + k - 1], stein=stein, power=powers[b0 + k - 1], robust=rmode, robust_tol=robust_tol, moments=moments)
                 end
             end
             for k in 1:blen
@@ -1781,14 +2141,15 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
                 # scalar loop — no broadcast temporaries per site (rank-1: 1×1 dQ)
                 dQ, dQi = ups[k].dQ, G.Qi[i]
                 dr, ri = ups[k].dr, G.ri[i]
+                pw = powers[i]
                 for j in eachindex(dQ)
-                    δsite = max(δsite, abs(dQ[j] - power * dQi[j]))
+                    δsite = max(δsite, abs(dQ[j] - pw * dQi[j]))
                 end
                 for j in eachindex(dr)
-                    δsite = max(δsite, abs(dr[j] - power * ri[j]))
+                    δsite = max(δsite, abs(dr[j] - pw * ri[j]))
                 end
             end
-            _apply_batch!(G, st, avs, b0, b1, ups, damp, power)   # fused rank-B on DenseState
+            _apply_batch!(G, st, avs, b0, b1, ups, damp, powers)   # fused rank-B on DenseState
         end
         _batch_post!(st)
     end
@@ -1797,15 +2158,24 @@ function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::Qu
     return δsite
 end
 
+# scalar-rule convenience for manual sweeps (see _sweep_sequential! above)
+function _sweep_batch!(G::EPApprox, st::AbstractEPState, avs, batch::Int, qr::QuadRule, stein::Bool, damp::Float64, power::Float64, rmode::Symbol, robust_tol::Float64, moments::Symbol=:quadrature)
+    qrs = _resolve_rules(qr, G.model)
+    _prep_shape_rule!(G.ws, qrs, rmode)
+    return _sweep_batch!(G, st, avs, batch, qrs, stein, damp, _resolve_powers(power, nsites(G)),
+                         rmode, robust_tol, moments)
+end
+
 # EXPERIMENTAL cached-marginal sweep: frozen-factor sweep over the cached
 # marginals — per-site work is read-only (cavity from the cache + reweighted
 # quadrature, no solves), so the compute phase is threaded; the applies
 # (O(1) diagonal updates for unary sites) run serially
-function _sweep_cached!(G::EPApprox, st::AbstractEPState, ws::EPWorkspace, avs, qr::QuadRule, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, want_ess::Bool)
+function _sweep_cached!(G::EPApprox, st::AbstractEPState, ws::EPWorkspace, avs, qrs::Vector{QuadRule}, stein::Bool, damp::Float64, rmode::Symbol, robust_tol::Float64, want_ess::Bool)
     n = nsites(G)
     ups = ws.ups
     Threads.@threads for i in 1:n
-        ups[i] = _hot1d_compute!(G, i, avs[i], st, qr, stein, damp, rmode, robust_tol, true, want_ess)
+        ups[i] = _hot1d_compute!(G, i, avs[i], st, qrs[i], stein, damp, rmode, robust_tol, true, want_ess,
+                                nothing, false, _qrc_at(ws, i, Val(true)))
     end
     δsite = 0.0
     for i in 1:n
@@ -1851,8 +2221,27 @@ end
 
 # --- the two loops ------------------------------------------------------------
 
+# one sweep cycle: pre-sweep state maintenance → sweep → fold → residual.
+# `m` is the previous cycle's μ (the convergence reference), `dμ` the workspace
+# buffer. Factored out of the loop so a REJECTED cycle (state-health guard,
+# DECONV_EP.md §7) can be retried with stronger damping without duplicating it.
+function _sweep_cycle!(G::EPApprox, st::AbstractEPState, ws::EPWorkspace, avs, batch::Int, m;
+                       qrs::Vector{QuadRule}, damp::Float64, stein::Bool, powers::Vector{Float64}, rmode::Symbol,
+                       robust_tol::Float64, crit::Symbol, resync::Int, c::Int,
+                       moments::Symbol=:quadrature)
+    _pre_sweep!(st, G, ws, avs, false, false, c, resync)
+    crit === :rel && _post_sd!(ws.sd, st, c, resync)
+    δsite = batch > 0 ?
+        _sweep_batch!(G, st, avs, batch, qrs, stein, damp, powers, rmode, robust_tol, moments) :
+        _sweep_sequential!(G, st, avs, qrs, stein, damp, powers, rmode, robust_tol, moments)
+    _fold_sweep!(st, false, false)
+    dμ = ws.dμ                       # Δμ into the workspace buffer (no alloc)
+    dμ .= st.μ .- m
+    return _convergence_δ(crit, dμ, ws, δsite, false)
+end
+
 # main loop: sequential (batch=0) or mini-batch (batch>0) sweeps
-function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, crit::Symbol, resync::Int, moments::Symbol=:quadrature, verbose::Bool=false)
+function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qrs::Vector{QuadRule}, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, powers::Vector{Float64}, rmode::Symbol, robust_tol::Float64, crit::Symbol, resync::Int, moments::Symbol=:quadrature, guard::Symbol=:auto, verbose::Bool=false)
     ws = G.ws
     if st isa Union{DenseState,CholeskyState} && (st isa DenseState || avs !== nothing)
         ws.drift0 = _drift_residual(st, G, avs, ws, 0)  # roundoff floor at fit start
@@ -1861,17 +2250,54 @@ function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr:
     δ = Inf
     ncycles = 0
     n = nsites(G)
+    # state-health guard (DECONV_EP.md §7): `refμ`/`refvar` are the magnitudes the
+    # state legitimately lives at (scale-free — see _health_reference), `budget`
+    # caps the rejected attempts per fit.
+    refμ, refvar = _health_reference(G, st, ws)
+    guard_on = guard !== :off
+    gstrict = guard === :strict
+    budget = max(2, maxcycles ÷ 4)
+    _snapshot_sites!(ws, G)              # rollback point: the fit-start state (O(p))
     for c in 1:maxcycles
         t0 = time()
-        _pre_sweep!(st, G, ws, avs, false, false, c, resync)
-        crit === :rel && _post_sd!(ws.sd, st, c, resync)
-        δsite = batch > 0 ?
-            _sweep_batch!(G, st, avs, batch, qr, stein, damp, power, rmode, robust_tol, moments) :
-            _sweep_sequential!(G, st, avs, qr, stein, damp, power, rmode, robust_tol, moments)
-        _fold_sweep!(st, false, false)
-        dμ = ws.dμ                       # Δμ into the workspace buffer (no alloc)
-        dμ .= st.μ .- m
-        δ = _convergence_δ(crit, dμ, ws, δsite, false)
+        damp_c = damp
+        δ = Inf                          # a fully rejected cycle achieves nothing
+        for attempt in 0:_HEALTH_MAXRETRY
+            δ_c = _sweep_cycle!(G, st, ws, avs, batch, m; qrs=qrs, damp=damp_c, stein=stein,
+                                powers=powers, rmode=rmode, robust_tol=robust_tol, crit=crit,
+                                resync=resync, c=c, moments=moments)
+            h = guard_on ? _state_health(G, st, ws, δ_c, refμ, refvar; strict=gstrict) : :ok
+            if h === :ok
+                δ = δ_c
+                _snapshot_sites!(ws, G)  # a HEALTHY cycle becomes the new rollback point
+                break
+            end
+            # REJECT the cycle: roll the site parameters back to the cycle-start
+            # snapshot, rebuild (Q, r) exactly from them (never continue from a
+            # corrupted state), and retry with stronger damping while the per-fit
+            # budget lasts; afterwards fall back to the legacy behaviour.
+            G.nreject += 1
+            verbose && _health_note(c, h, G.nreject, max(damp_c/2, _HEALTH_DAMP_MIN))
+            _restore_sites!(ws, G)
+            _resync_from_sites!(st, G)
+            m .= st.μ                    # resumed from the restored state
+            ws.drift0 = zero(ws.drift0)
+            if attempt == _HEALTH_MAXRETRY || G.nreject >= budget
+                # Even heavily damped retries explode: give the guard up for this
+                # fit rather than changing the trajectory of a model that reaches
+                # its fixed point anyway (e.g. the documented spurious all-included
+                # spike-and-slab collapse). The state is left on the rolled-back,
+                # self-consistent point and the legacy path takes over — reported
+                # through G.nreject.
+                guard_on = false
+                @warn "EP state-health guard gave up at cycle $c after $(G.nreject) rejected " *
+                      "cycles (the state kept exploding) — continuing without it. Reduce damp, " *
+                      "sharpen the ladder in smaller steps, raise the quadrature degree, or use " *
+                      "robust=:adaptive." maxlog=1
+                break
+            end
+            damp_c = max(damp_c / 2, _HEALTH_DAMP_MIN)
+        end
         ncycles = c
         if verbose                         # one-line progress on very slow cycles (> 30 s)
             msg = _maybe_report_cycle_progress(c, time() - t0)
@@ -1883,27 +2309,67 @@ function _fit_sweep_loop!(G::EPApprox, st::AbstractEPState, avs, batch::Int; qr:
     return δ, ncycles
 end
 
+# verbose note for a rejected cycle (the reason symbol says what the health
+# probe saw; maxlog keeps a badly behaved fit from flooding the log)
+function _health_note(c::Int, h::Symbol, nrej::Int, damp_next::Float64)
+    @info "EP cycle $c: state health=$(h) — cycle rejected (rollback #$nrej), retrying " *
+          "with damp=$(round(damp_next, sigdigits=3))" maxlog=8
+    return nothing
+end
+
+
 # EXPERIMENTAL cached-marginal loop (full sweeps only): the per-site marginals
 # (m_i, s_i) are cached and refreshed every `refresh` cycles (or early when the
 # min quadrature ESS drops below `ess_min`) — between refreshes the per-site
 # work is O(1) + quadrature with NO solves/matvecs. No measured gains yet;
-# kept as a separate loop on purpose.
-function _fit_cached_loop!(G::EPApprox, st::AbstractEPState, avs; qr::QuadRule, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, crit::Symbol, refresh::Int, ess_min::Float64, resync::Int)
+# kept as a separate loop on purpose. The state-health guard (DECONV_EP.md §7)
+# applies here too: a rejected cycle rolls the site parameters back to the
+# cycle-start snapshot, resyncs the state from them and forces a refresh.
+function _fit_cached_loop!(G::EPApprox, st::AbstractEPState, avs; qrs::Vector{QuadRule}, maxcycles::Int, tol::Float64, damp::Float64, stein::Bool, power::Float64, rmode::Symbol, robust_tol::Float64, crit::Symbol, refresh::Int, ess_min::Float64, resync::Int, guard::Symbol=:auto, verbose::Bool=false)
     ws = G.ws
     m = copy(st.μ)
     δ = Inf
     ncycles = 0
     force_refresh = true
+    refμ, refvar = _health_reference(G, st, ws)
+    guard_on = guard !== :off
+    gstrict = guard === :strict
+    budget = max(2, maxcycles ÷ 4)
+    _snapshot_sites!(ws, G)
     for c in 1:maxcycles
-        refresh_now = force_refresh || (c - 1) % refresh == 0
-        _pre_sweep!(st, G, ws, avs, true, refresh_now, c, resync)
-        crit === :rel && _post_sd!(ws.sd, st, c, resync)   # sparse: no-op while stale/frozen
-        δsite = _sweep_cached!(G, st, ws, avs, qr, stein, damp, rmode, robust_tol, ess_min > 0)
-        _fold_sweep!(st, true, refresh_now)
-        dμ = ws.dμ
-        dμ .= st.μ .- m
-        δ = _convergence_δ(crit, dμ, ws, δsite, true)
-        force_refresh = ess_min > 0 && minimum(ws.marg_ess) < ess_min
+        damp_c = damp
+        δ = Inf
+        for attempt in 0:_HEALTH_MAXRETRY
+            refresh_now = force_refresh || (c - 1) % refresh == 0
+            _pre_sweep!(st, G, ws, avs, true, refresh_now, c, resync)
+            crit === :rel && _post_sd!(ws.sd, st, c, resync)   # sparse: no-op while stale/frozen
+            δsite = _sweep_cached!(G, st, ws, avs, qrs, stein, damp_c, rmode, robust_tol, ess_min > 0)
+            _fold_sweep!(st, true, refresh_now)
+            dμ = ws.dμ
+            dμ .= st.μ .- m
+            δ_c = _convergence_δ(crit, dμ, ws, δsite, true)
+            h = guard_on ? _state_health(G, st, ws, δ_c, refμ, refvar; strict=gstrict) : :ok
+            if h === :ok
+                δ = δ_c
+                _snapshot_sites!(ws, G)
+                break
+            end
+            G.nreject += 1
+            verbose && _health_note(c, h, G.nreject, max(damp_c/2, _HEALTH_DAMP_MIN))
+            _restore_sites!(ws, G)
+            _resync_from_sites!(st, G)
+            m .= st.μ
+            ws.drift0 = zero(ws.drift0)
+            force_refresh = true
+            if attempt == _HEALTH_MAXRETRY || G.nreject >= budget
+                guard_on = false
+                @warn "EP state-health guard gave up at cycle $c after $(G.nreject) rejected " *
+                      "cycles (the state kept exploding) — continuing without it." maxlog=1
+                break
+            end
+            damp_c = max(damp_c / 2, _HEALTH_DAMP_MIN)
+        end
+        force_refresh = force_refresh || (ess_min > 0 && minimum(ws.marg_ess) < ess_min)
         ncycles = c
         δ < tol && break
         m .= st.μ
@@ -1911,19 +2377,25 @@ function _fit_cached_loop!(G::EPApprox, st::AbstractEPState, avs; qr::QuadRule, 
     return δ, ncycles
 end
 
+
 # --- driver -------------------------------------------------------------------
 
-function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, rmode::Symbol=:off, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, verbose::Bool=true) where {ST<:AbstractEPState}
+function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power=1.0, resync::Int=10, rmode::Symbol=:off, robust_tol::Float64=1e-6, crit::Symbol=:rel, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, guard::Symbol=:auto, verbose::Bool=true) where {ST<:AbstractEPState}
     ws = G.ws
     n = nsites(G)
     _reset_quad_diag!(G)   # per-site quadrature diagnostics describe THIS fit (DECONV_EP.md §5)
+    G.nreject = 0          # state-health rejections of THIS fit (DECONV_EP.md §7)
     avs = _site_row_views(G)
+    qrs = _resolve_rules(qr, G.model)   # per-site rules, ONCE per fit (DECONV_EP.md §2)
+    powers = _resolve_powers(power, n)  # per-site fractional-EP α, ONCE per fit
+    all1 = _all_one(powers)             # fused power==1 hot paths valid?
+    _prep_shape_rule!(ws, qrs, rmode)   # coarse companions for the §8 shape check
     batch, parallel = _normalize_sweep(batch, parallel, n)
     # cached-marginal mode is a property of full sweeps (B = n): only then are
     # all proposals computed against the same state, so the marginals can be
     # cached and refreshed. The quadratic-moments mode is not supported there
     # (it bypasses the fused hot path), so it disables the cache.
-    use_cache = parallel && _cache_eligible(st) && avs !== nothing && power == 1.0 && moments === :quadrature
+    use_cache = parallel && _cache_eligible(st) && avs !== nothing && all1 && moments === :quadrature
     ws.cache_on = use_cache
     if crit === :rel
         # posterior sd scale for the relative criterion; ws.sd starts at ones
@@ -1931,9 +2403,9 @@ function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6
         _post_sd!(ws.sd, st) || (sync!(st); _post_sd!(ws.sd, st))
     end
     if use_cache
-        δ, ncycles = _fit_cached_loop!(G, st, avs; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, resync=resync)
+        δ, ncycles = _fit_cached_loop!(G, st, avs; qrs=qrs, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, resync=resync, guard=guard, verbose=verbose)
     else
-        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, power=power, rmode=rmode, robust_tol=robust_tol, crit=crit, resync=resync, moments=moments, verbose=verbose)
+        δ, ncycles = _fit_sweep_loop!(G, st, avs, batch; qrs=qrs, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, powers=powers, rmode=rmode, robust_tol=robust_tol, crit=crit, resync=resync, moments=moments, guard=guard, verbose=verbose)
     end
     if use_cache && !(st isa SparseState)
         _rebuild_state_from_sites!(st, G, avs)   # fold the last sweeps into (Q, r)
@@ -1950,7 +2422,8 @@ function _fit_impl!(G::EPApprox, st::ST; qr=QuadRule(20), maxcycles=50, tol=1e-6
            batch > 0 ? "batch=$batch" : "sequential"
     if verbose
         deg = G.ndegenerate > 0 ? ", ndegenerate=$(G.ndegenerate)" : ""
-        @info "EP fit: cycles=$ncycles, δ=$(round(G.lastδ, sigdigits=3)), tol=$tol, crit=$crit, mode=$mode, converged=$(δ < tol), status=$(G.status)$deg"
+        rej = G.nreject > 0 ? ", nreject=$(G.nreject)" : ""
+        @info "EP fit: cycles=$ncycles, δ=$(round(G.lastδ, sigdigits=3)), tol=$tol, crit=$crit, mode=$mode, converged=$(δ < tol), status=$(G.status)$deg$rej"
     end
     δ < tol || @info "EP did not reach tolerance (δ=$δ); consider damping or more quadrature nodes"
     # spike-and-slab spurious "everything included" fixed point: mean posterior
@@ -1976,6 +2449,22 @@ for rank-1 sites, `power=α` is fractional EP (target unchanged), `resync`
 is the *maximum* interval (in cycles) between exact state resyncs from `Q`
 (Woodbury drift; on the dense backend an adaptive ΣQ = I probe resyncs
 earlier when drift exceeds 1e-8).
+`qr` is the per-site quadrature rule: either a single `QuadRule` (every site
+uses it — rank-generic Gauss–Hermite / [`trap_rule`](@ref) rules are tensored
+on demand for rank-`d` sites), or a `Dict{Int,QuadRule}` keyed by site RANK
+(`rank = size(A, 1)`, the number of rows of the site's projection matrix), so
+sites of different ranks can use different rules — e.g.
+`Dict(2 => QuadRule(40), 4 => smolyak_rule(5, 4))` gives the rank-2 data sites
+of the deconvolution model a rich tensor rule and its rank-4 repulsion walls a
+sparse grid. The reserved key `0` is the FALLBACK rule for every rank absent
+from the map; a rank that is neither present nor covered by key `0` throws a
+descriptive `ArgumentError`. A sparse (`smolyak_rule`) grid is rank-specific:
+`size(grid, 1)` must equal the rank of each site it is applied to
+(`ArgumentError` otherwise), and the per-site tensor-node budget
+(`_tilted_quad_diag`, cap 50k nodes) is checked per site against that site's
+own rule. The map is resolved ONCE per fit into a per-site rule vector, so the
+hot path is untouched and a scalar `qr` is bit-identical to previous versions.
+
 `robust` selects the robust integration mode (rank-1 and rank-2/3 sites;
 `robust=false`/`:off` = off, default):
 
@@ -2013,6 +2502,34 @@ For **rank-2/3 sites** `robust=:adaptive` runs the rank-d detector
   e.g. the kinked rank-2 gas factors `||η||^β` where GH30 diverges but
   `trap_rule(8,401)` converges. `robust=true`/`:off` are unchanged for
   rank-d (plain quadrature).
+
+**Stability guard (DECONV_EP.md §7).** `guard` selects how the fit loop reacts
+to a broken EP state; after every sweep it probes the state (O(p), no
+factorization) and REJECTS a failing cycle — the site parameters roll back to the
+last healthy cycle (one O(p) copy per cycle), the state is rebuilt exactly from
+them (`Q = τ·Q0 + ΣᵢAᵢ'QᵢAᵢ`) and the cycle is retried with half the damping (down
+to `1e-3`), up to 2 retries per cycle and `max(2, maxcycles÷4)` rejections per fit.
+If even the damped retries fail, the guard gives up for that fit with one warning
+and the legacy path takes over from the rolled-back, self-consistent state (so a
+model that reaches its fixed point anyway is unaffected):
+
+- `guard=:auto` (default, ≡ `true`) — reject non-finite states only (a
+  non-finite residual or non-finite site natural parameters `Qᵢ`/`rᵢ`, i.e. the
+  accumulated `Q`, `r` cannot be trusted). Everything else is left to the
+  package's own machinery, whose recovery behaviour is documented and must not
+  change — in particular the spurious all-included spike-and-slab collapse, which
+  legitimately passes through `|μ| ~ 1e23` before it settles;
+- `guard=:strict` — additionally reject a *finite* runaway magnitude (`|μ|` or
+  `diag Σ` beyond `1e15`/`1e20` × the model's own reference scale, i.e. the
+  "δ ~ 1e16, negative marginal variances" explosions of hard models such as a
+  too-steep deconvolution σ²-ladder). This rewrites the trajectory of such a fit
+  (that is the point: on the deconvolution repro it keeps `|μ|` at ~1e12 instead
+  of letting it reach ~1e26), so it is opt-in;
+- `guard=:off` (≡ `false`) — no guard (exactly the previous behaviour).
+
+`G.nreject` counts the rejected cycles of the last `fit!` (also in the summary
+line and in `show(G)`); it is 0 whenever the guard stayed silent, and the
+trajectory is then bit-identical to previous versions.
 
 `moments=:quadratic` selects the
 quadratic site moments (`cavity_quadratic_moments`, src/moments.jl):
@@ -2071,9 +2588,9 @@ convergence summary (cycles run, final δ, tol, crit, sweep mode) after the
 loop; `verbose=false` silences it (the non-convergence warning is always
 printed).
 """
-function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power::Float64=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, init::Symbol=:parallel, verbose::Bool=true)
+function ep(M::EPModel; qr=QuadRule(20), maxcycles=50, tol=1e-6, damp=1.0, stein::Bool=false, parallel::Bool=false, power=1.0, resync::Int=10, robust::Union{Bool,Symbol}=false, robust_tol::Float64=1e-6, crit::Symbol=:rel, backend::Symbol=:auto, refresh::Int=1, ess_min::Float64=0.0, batch::Int=0, moments::Symbol=:quadrature, init::Symbol=:parallel, guard::Union{Bool,Symbol}=:auto, verbose::Bool=true)
     G = EPApprox(M, qr=qr, stein=stein, power=power, backend=backend, moments=moments, init=init)
-    fit!(G, qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, verbose=verbose)
+    fit!(G, qr=qr, maxcycles=maxcycles, tol=tol, damp=damp, stein=stein, parallel=parallel, power=power, resync=resync, robust=robust, robust_tol=robust_tol, crit=crit, refresh=refresh, ess_min=ess_min, batch=batch, moments=moments, guard=guard, verbose=verbose)
 end
 
 """

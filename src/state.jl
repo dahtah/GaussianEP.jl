@@ -512,7 +512,23 @@ function sync!(st::DenseState)
         st.Q .= Symmetric(F.vectors * Diagonal(clamp.(F.values, floor, Inf)) * F.vectors')
         cholesky(Symmetric(st.Q))
     end
-    st.Σ .= inv(Symmetric(st.Q))
+    # Σ = Q⁻¹. An exploded state can make Q numerically singular (LAPACK "zero
+    # pivot"): instead of throwing SingularException out of fit! (DECONV_EP.md
+    # §7), fall back to the eigen inverse with a RELATIVE clamp — the state stays
+    # finite (huge), which is exactly what the fit loop's health guard and the
+    # per-site quadrature diagnostics are meant to see.
+    okΣ = try
+        st.Σ .= inv(Symmetric(st.Q))
+        true
+    catch
+        false
+    end
+    if !okΣ
+        F = eigen(Symmetric(st.Q))
+        all(isfinite, F.values) || throw(ErrorException("sync!: Q has non-finite eigenvalues; state unrecoverable, refit"))
+        floor = 1e-12 * maximum(abs, F.values)
+        st.Σ .= F.vectors * Diagonal(1 ./ clamp.(F.values, floor, Inf)) * F.vectors'
+    end
     st.μ .= st.Σ * st.r
     st.logdetQ = 2 * sum(log, diag(C.L))
     return st

@@ -635,7 +635,7 @@ end
 
 """
     autotune_logml(M::HPModel; G=nothing, maxit=100, tol=1e-6, opttol=1e-4,
-                   step0=1.0, step_max=8.0, qr=nothing, backend=:auto,
+                   gtol=1e-2, step0=1.0, step_max=8.0, qr=nothing, backend=:auto,
                    verbose=false, fit_kwargs...) ->
                    NamedTuple(; θ, G, logml, niter, history)
 
@@ -663,7 +663,12 @@ Two tolerances, with distinct roles:
 - `opttol` — the **optimiser's** stop criterion: the ascent stops when the
   relative improvement of `log_ml` falls below it,
   `|Δ log_ml| < opttol·(1 + |log_ml|)` (default `1e-4`), or after `maxit`
-  iterations, or when no ascent direction is found.
+  iterations, or when no ascent direction is found. NB a small improvement
+  alone is NOT convergence — in a narrow curved valley the line search can
+  collapse to a tiny backtracked step while the gradient is still large —
+  so the `opttol` stop only fires when the gradient norm in the
+  unconstrained space is ALSO small: `gn < gtol` (default `1e-2`, in log_ml
+  units per unit z-step; `gtol=Inf` restores the old improvement-only rule).
 
 `backend` only affects the CONSTRUCTION calls (`ep` / `warm_start`, which
 take no fit keywords); every other keyword in `fit_kwargs...` (`maxcycles`,
@@ -685,8 +690,9 @@ r.G        # EPApprox at the optimum
 """
 function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
                         maxit::Int=100, tol::Float64=1e-6, opttol::Float64=1e-4,
-                        step0::Float64=1.0, step_max::Float64=8.0, qr=nothing,
-                        backend::Symbol=:auto, verbose::Bool=false, fit_kwargs...)
+                        gtol::Float64=1e-2, step0::Float64=1.0, step_max::Float64=8.0,
+                        qr=nothing, backend::Symbol=:auto, verbose::Bool=false,
+                        fit_kwargs...)
     tr = [_hp_transform(M, i) for i in eachindex(M.names)]
     θ = copy(M.values)
     z = [tr[i].to_z(θ[i]) for i in eachindex(θ)]
@@ -716,12 +722,19 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
         gz = [gθ[i] * tr[i].dθdz(z[i]) for i in eachindex(z)]
         gn = sqrt(sum(abs2, gz))
         gn < 1e-12 && break                       # already stationary
-        # Polak–Ribière+ conjugate direction (restart when β ≤ 0)
-        dir = gz ./ gn                            # gradient (steepest) part
+        # Polak–Ribière+ conjugate direction (restart when β ≤ 0), with the
+        # standard ascent safeguard: PR+ only enforces β ≥ 0, but on strongly
+        # curved valleys β·dprev can dominate steepest descent and produce a
+        # direction with dot(gz, dir) ≤ 0 — then NO step size improves and the
+        # line search fails while the gradient is still large. Restart from
+        # the pure gradient whenever the CG direction is not uphill.
+        gdir = gz ./ gn                          # pure gradient (steepest) direction
+        dir = gdir
         if dprev !== nothing && gprev !== nothing
             β = dot(gz, gz .- gprev) / dot(gprev, gprev)
             if β > 0
-                dir = dir .+ β .* dprev          # CG: keep the previous direction
+                dtry = gdir .+ β .* dprev        # CG: keep the previous direction
+                dot(gz, dtry) > 1e-12 * gn && (dir = dtry)
             end
         end
         dprev, gprev = dir, gz
@@ -754,10 +767,13 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
             end
             s *= 0.5
         end
-        if s_acc === nothing && dprev !== dir
-            # no improving step along the CG direction: restart from the pure
-            # gradient direction once before giving up
-            dprev = dir = gz ./ gn
+        if s_acc === nothing && dir !== gdir
+            # no improving step along the CG direction (possible when the
+            # safeguard above was insufficient, e.g. fit noise): restart from
+            # the pure gradient direction once before giving up. NB compare
+            # against gdir by IDENTITY — dir === gdir iff the direction was
+            # already the pure gradient (a value test would defeat the point)
+            dprev = dir = gdir
             s = step
             for _ in 1:12
                 r = try_step(s)
@@ -787,7 +803,14 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
             break                                 # no ascent direction found at any step
         end
         if abs(history[end] - history[end-1]) < opttol * (1 + abs(logml))
-            break                                  # relative improvement below opttol
+            # small improvement alone is NOT convergence: in a narrow curved
+            # valley the line search can collapse to a tiny backtracked step
+            # while the gradient is still large (found on the quantile-reg
+            # (τ,σ) surface: stop after 2 iterations with dlog_ml/dτ ≈ 500).
+            # gn is the gradient norm at the PRE-step point; a small accepted
+            # step means the post-step gradient is close to it. gtol=Inf
+            # restores the old improvement-only rule.
+            gn < gtol && break   # relative improvement below opttol AND gradient small
         end
     end
     # final state: M is at the last TRIED point — restore the best
