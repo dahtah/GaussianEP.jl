@@ -44,7 +44,9 @@ makedocs(
     sitename = "GaussianEP.jl",
     modules = [GaussianEP],
     doctest = false,
-    format = Documenter.HTML(),
+    # notebook pages legitimately carry embedded figures (base64 PNGs of
+    # 100-300 KiB); Documenter's default 200 KiB page cap rejects them
+    format = Documenter.HTML(size_threshold = 1024^2, size_threshold_warn = 250 * 1024),
     pages = pages,
     # internal helpers with docstrings that are not (yet) in the manual
     warnonly = [:missing_docs],

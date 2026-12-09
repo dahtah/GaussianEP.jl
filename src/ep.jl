@@ -141,6 +141,9 @@ a full `Q`, `SparseState` for a sparse `Q0`). Constructed empty; run `fit!`
 later `fit!` that does not override it: a single `QuadRule` (all sites) or a
 `Dict{Int,QuadRule}` keyed by site RANK (`size(A, 1)`), with the reserved key
 `0` as the fallback rule for ranks absent from the map — see [`ep`](@ref).
+`power` is the fractional-EP exponent used by that same init pass: a scalar
+(all sites) or a per-site `AbstractVector{<:Real}` of length `nsites` (see
+[`ep`](@ref)).
 `moments=:quadratic` selects the quadratic site moments
 (`cavity_quadratic_moments`, src/moments.jl: 2nd-order Taylor expansion of the
 log-tilted density at the cavity mean) for the site initialisation (any rank)
@@ -1483,7 +1486,13 @@ Run expectation propagation on `G` in place until convergence (or
 `damp` ∈ (0,1] damps the site updates, `parallel=true` uses damped Jacobi
 (parallel) updates — equivalent to `batch=n` (full mini-batch), `stein=true`
 uses Stein/autodiff moments for rank-1
-sites, `power=α` is fractional EP (target unchanged), `resync` is the
+sites, `power=α` is fractional EP (target unchanged) with α either a scalar
+(all sites) or a per-site `AbstractVector{<:Real}` of length `nsites` — the
+cavity removes the fraction αᵢ of site i, the tilted moments use `f_i^{αᵢ}`
+and the site is recombined as `Qᵢ ← (1-αᵢ)Qᵢ + dQᵢ`; `log_ml` stays the honest
+evidence of the unchanged target (the tilted normalizer is recomputed against
+the full power-1 cavity, per site). With a vector, the fused `power == 1` hot
+path is used only when every αᵢ = 1, `resync` is the
 *maximum* interval (in cycles) between exact state resyncs from `Q` (Woodbury
 drift; on the dense backend an adaptive ΣQ = I probe resyncs earlier when the
 drift monitor fires), `qr` is the per-site quadrature rule: a single
@@ -2449,6 +2458,19 @@ for rank-1 sites, `power=α` is fractional EP (target unchanged), `resync`
 is the *maximum* interval (in cycles) between exact state resyncs from `Q`
 (Woodbury drift; on the dense backend an adaptive ΣQ = I probe resyncs
 earlier when drift exceeds 1e-8).
+`power` accepts a scalar α for every site (the historical behaviour,
+bit-identical) or an `AbstractVector{<:Real}` with ONE entry per site, i.e.
+fractional EP with a different α per factor — e.g. α = 1 on the Gaussian
+factors and α < 1 on the sharp ones (`ep(M; power=[0.5, 0.5, 1.0, …])`).
+Per site i the cavity removes the fraction αᵢ of the site approximation, the
+tilted moments use `f_i^{αᵢ}`, and the site is recombined as
+`Qᵢ ← (1-αᵢ)Qᵢ + dQᵢ`; the target is unchanged and `log_ml` stays honest (the
+tilted normalizer is recomputed against the full power-1 cavity, which is a
+per-site computation). The vector is resolved once per fit
+(`_resolve_powers`) and validated (length = `nsites`, finite, > 0:
+`ArgumentError` otherwise). The fused rank-1 `power == 1` hot path — and the
+cached-marginal mode — are used only when ALL entries are 1, so a vector of
+ones is bit-identical to `power=1.0`.
 `qr` is the per-site quadrature rule: either a single `QuadRule` (every site
 uses it — rank-generic Gauss–Hermite / [`trap_rule`](@ref) rules are tensored
 on demand for rank-`d` sites), or a `Dict{Int,QuadRule}` keyed by site RANK
@@ -2493,7 +2515,7 @@ hot path is untouched and a scalar `qr` is bit-identical to previous versions.
 For **rank-2/3 sites** `robust=:adaptive` runs the rank-d detector
   `_gh_underresolved_d` on the same tensor/Smolyak nodes already evaluated by
   `_tilted_quad_diag` (free) and, when it fires, the rank-d ladder
-  [`_adaptive_fallback_d`](@ref): (a) tilted mode by safeguarded Newton on
+  `_adaptive_fallback_d`: (a) tilted mode by safeguarded Newton on
   `∇g` (ForwardDiff, dense `d×d`), (b) mode-centered tensor trapezoid grid
   with width from the inverse Hessian (~41–81 nodes/dim with nested
   refinement, NOT 401), (d) `smolyak_rule(level, d; base=:trap)` as an option,
@@ -2662,6 +2684,22 @@ weak-prior Poisson grids — eval/latte/README.md §Limitations 4).
 # density-valued likelihoods (GLik, GaussLik, LaplaceLik, ...) — unchanged legacy
 # behavior for models without constraint sites
 _log_sup(l::Likelihood) = _is_pmf(l) ? 0.0 : Inf   # TightConstraintLik adds a finite sup in src/intrinsic.jl
+"""
+    log_ml_ub(M::EPModel) -> Float64
+
+Upper bound on the model's log marginal likelihood,
+`log m(y) ≤ Σᵢ dᵢ · log sup_η fᵢ(η, yᵢ)` with `dᵢ = size(Aᵢ, 1)` the site
+rank and the sup over the linear predictor: the sum is `0` when every site
+factor is a pmf/indicator likelihood (the built-in observation pmfs are
+conditional probabilities, so `m(y) ≤ 1`), a finite negative value when
+tight-constraint sites are present (Gaussian sup), and `Inf` as soon as one
+factor is a density in η (`GLik`, `GaussLik`, `LaplaceLik`, ...) — density
+models have an unbounded marginal likelihood and the bound does not apply.
+
+Used by the end-of-fit sanity check: a fit that reaches tolerance but whose
+`log_ml` exceeds this bound (or whose per-site evidence is non-finite) is
+classified `status = :spurious` — see `converged(G)` and the `fit!` warning.
+"""
 function log_ml_ub(M::EPModel)
     s = 0.0
     for site in M.sites

@@ -6,6 +6,7 @@
 ep
 GaussianEP.fit!
 log_ml
+log_ml_ub
 min_ess
 ```
 
@@ -21,6 +22,16 @@ factor from `log_ml`; `log_ml` warns when they are present).
 ```@docs
 EPModel
 Site
+```
+
+## Constrained models
+
+Intrinsic (improper-prior) models are made proper by pinning the null space
+of `Q0` with linear constraints — see the `constraints` keyword of `EPModel`:
+
+```@docs
+add_constraint!
+check_constraints
 ```
 
 ## Quadrature rules
@@ -153,6 +164,20 @@ spike_slab_lm
     and related SPDE tooling) rather than these in-repo approximations.
     `gmrf_1d` remains exported as the minimal 1D example used in the
     "Sparse GMRF backend" notebook (`docs/src/notebooks/gmrf_sparse.md`).
+
+## Leave-one-out
+
+Approximate leave-one-out prediction and model criticism from a fitted `G`,
+based on the per-site cavity tilted normalizers `G.logZi`:
+
+```@docs
+loo_logp
+loo_pred
+loo_elpd
+loo_loss
+ZeroOneLoss
+LogLoss
+```
 
 ## Hyperparameter selection
 

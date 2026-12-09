@@ -2,21 +2,25 @@
 EditURL = "../../notebooks/gmrf_sparse.jl"
 ```
 
-# Sparse GMRF backend (`SparseState`) — 1D latent field with GaussianEP.jl
+# Sparse GMRF — a 1-D latent field with GaussianEP.jl
 
-GaussianEP.jl can run EP on models with a **sparse** prior precision `Q0`
-using the `SparseState` backend: a CHOLMOD LDL' factorization of `Q` is
-cached and refreshed only when `Q` changes, so each site update costs one
-sparse triangular solve instead of a dense Woodbury update. With
-`backend=:auto` (the default), a sparse `Q0` automatically dispatches to
-`SparseState`; `backend=:dense` forces the dense Woodbury backend.
+Many models that GaussianEP.jl fits have a **sparse** prior precision `Q0`:
+Markov random fields, finite-difference Laplacians, SPDE discretisations. They
+are built and fitted exactly like any other model — the same `EPModel`, the
+same `ep` call — but the fit then scales roughly linearly in the dimension
+instead of cubically, which is what makes fields with thousands of nodes
+affordable. A single keyword (`backend`) lets you choose the solver, and the
+fit tells you which one ran, so you can compare them on a small problem
+before trusting the fast one on a big one.
 
-The model here is a 1D Gaussian Markov random field (GMRF) with
-Bernoulli-logistic observations — the sparse analog of GP classification
-(see the `gp_classification_literate.jl` notebook). `gmrf_1d(y, Logit(); ρ)`
-builds the `EPModel` with prior precision `Q0 = ρ·L + I`, where `L` is the
-tridiagonal finite-difference Laplacian (diag 2, off-diag −1), and one
-rank-1 `Logit()` site per grid point (`A_i = e_i'`, sparse).
+This notebook does that on a 1-D Gaussian Markov random field (GMRF) with
+Bernoulli-logistic observations — the sparse analogue of the GP
+classification notebook:
+
+1. build the model with `gmrf_1d(y, Logit(); ρ)`;
+2. check that the sparse and the dense solver give the same posterior;
+3. read the posterior field off the fit (mean, credible band, plot);
+4. scale to `p = 3000` nodes with `parallel=true` and time it.
 
 Run this file standalone with `julia --project=docs docs/notebooks/gmrf_sparse.jl`,
 or build the docs with `julia --project=docs docs/make.jl` — Literate then
@@ -41,9 +45,10 @@ Plots.GRBackend()
 %% [markdown]
 ## 2. Toy 1D latent field with binary observations
 
-A smooth latent field `x_true` (random walk, `p = 200` grid points) is
-observed through a Bernoulli-logistic likelihood: `y_i ~ Bernoulli(σ(x_i))`.
-This is exactly the setup of `test/sparse_state.jl`.
+A smooth latent field `x_true` (a random walk on `p = 200` grid points) is
+observed through a Bernoulli-logistic likelihood:
+`y_i ~ Bernoulli(σ(x_i))`. It is smooth, so each node's neighbours carry most
+of the information about it — which is what the sparse prior encodes.
 
 %%
 
@@ -65,8 +70,10 @@ p = 200 grid points, 169 positive observations
 ## 3. Build the GMRF model
 
 `gmrf_1d(y, Logit(); ρ=1.0)` returns an `EPModel` whose base measure is the
-Gaussian prior `N(0, Q0⁻¹)` with sparse tridiagonal `Q0 = ρL + I`, and whose
-sites are sparse unit rows `A_i = e_i'` with a `Logit()` likelihood.
+Gaussian prior `N(0, Q0⁻¹)` with sparse tridiagonal `Q0 = ρL + I` (the
+finite-difference Laplacian plus a ridge), and whose sites are sparse unit
+rows `A_i = e_i'` with a `Logit()` likelihood — one observation per node.
+Because `Q0` is sparse, the fit will use the sparse solver.
 
 %%
 
@@ -79,25 +86,26 @@ nothing
 ````
 
 ````
-Q0: SparseMatrixCSC{Float64, Int64}, nnz = 598 (tridiagonal: 598)
-sites: 200 rank-1 sites, A_i isa SparseMatrixCSC{Float64, Int64}
-model: EPModel in dim 200 with 200 sites, Q0::SparseMatrixCSC{Float64, Int64}
+Q0: SparseArrays.SparseMatrixCSC{Float64, Int64}, nnz = 598 (tridiagonal: 598)
+sites: 200 rank-1 sites, A_i isa SparseArrays.SparseMatrixCSC{Float64, Int64}
+model: EPModel in dim 200 with 200 sites, Q0::SparseArrays.SparseMatrixCSC{Float64, Int64}
 
 ````
 
 %% [markdown]
-## 4. EP on a small problem: `backend=:auto` / `:sparse` vs `:dense`
+## 4. Check that the sparse solver agrees with the dense one
 
-On a small `p` all backends are affordable, so we can check that the sparse
-backend agrees with the dense Woodbury backend. `backend=:auto` (default)
-dispatches the sparse `Q0` to `SparseState`.
+On a small field both solvers are cheap, so this is the place to confirm they
+agree before trusting the fast one. `backend=:auto` (the default) picks the
+sparse solver for a sparse `Q0`; `backend=:sparse` and `backend=:dense` force
+the choice, and `G.state` reports which one actually ran.
 
 %%
 
 ````julia
-Gauto = ep(M; maxcycles=100, tol=1e-8)                          # :auto → SparseState
-Gs    = ep(M; backend=:sparse, maxcycles=100, tol=1e-8)
-Gd    = ep(M; backend=:dense,  maxcycles=100, tol=1e-8)
+Gauto = ep(M; maxcycles=100, tol=1e-8, verbose=false)                      # :auto → sparse
+Gs    = ep(M; backend=:sparse, maxcycles=100, tol=1e-8, verbose=false)
+Gd    = ep(M; backend=:dense,  maxcycles=100, tol=1e-8, verbose=false)
 println("backend  state type                  log_ml        max|Δμ| vs dense   |Δlog_ml|")
 println("  :auto  $(rpad(string(typeof(Gauto.state)), 28)) $(rpad(round(log_ml(Gauto), digits=6), 12))")
 println("  :sparse $(rpad(string(typeof(Gs.state)), 28)) $(rpad(round(log_ml(Gs), digits=6), 12)) $(round(maximum(abs.(mean(Gs) .- mean(Gd))), sigdigits=3))            $(round(abs(log_ml(Gs) - log_ml(Gd)), sigdigits=3))")
@@ -109,11 +117,18 @@ nothing
 ````
 backend  state type                  log_ml        max|Δμ| vs dense   |Δlog_ml|
   :auto  GaussianEP.SparseState{Float64} -131.585596 
-  :sparse GaussianEP.SparseState{Float64} -131.585596  3.89e-16            2.84e-13
+  :sparse GaussianEP.SparseState{Float64} -131.585596  7.22e-16            8.53e-13
   :dense GaussianEP.DenseState{Float64} -131.585596  (reference)
 cor(posterior mean, true field) = 0.6849
 
 ````
+
+%% [markdown]
+The two solvers give the same posterior (means and `log_ml` agree to machine
+precision), so `backend=:auto` can be trusted — and the posterior mean
+correlates strongly with the true field. The correlation is well below 1
+because the observations are binary: each one only weakly constrains its
+node.
 
 %% [markdown]
 ## 5. Plot: posterior latent field vs. the true field
@@ -140,14 +155,14 @@ plt
 ```
 
 %% [markdown]
-## 6. Large `p`: `parallel=true` on the sparse backend, with timing
+## 6. Scaling up: `p = 3000` with `parallel=true`
 
-At large `p` the dense backend is O(p³) time / O(p²) memory and becomes
-impractical, while the sparse backend stays near-linear in `p` (tridiagonal
-`Q0`). Sequential EP on `SparseState` refactorizes once **per site**
-(exact Gauss–Seidel, same semantics as `:dense`); `parallel=true` switches
-to damped Jacobi updates — one refactorization per sweep plus `p` threaded
-sparse solves — which is the scalable path. Here `p = 3000`:
+The dense solver costs `O(p³)` time and `O(p²)` memory, so it is out of reach
+at this size; the sparse one stays near-linear in `p`. Its remaining
+bottleneck is that sites are visited one at a time — each visit needs its own
+factorisation of `Q`. `parallel=true` updates all sites at once instead, with
+`damp = 0.5` to keep the iterations stable; that is the scalable path,
+and it is what you should reach for on large fields. Here `p = 3000`:
 
 %%
 
@@ -159,21 +174,23 @@ ybig = rand(rng, pbig) .< 1 ./ (1 .+ exp.(-xbig))
 Mbig = gmrf_1d(ybig, Logit(); ρ=1.0)
 println("p = $pbig, nnz(Q0) = $(nnz(Mbig.Q0))")
 
-tpar = @timed ep(Mbig; backend=:sparse, parallel=true, damp=0.5, maxcycles=100, tol=1e-8)
+tpar = @timed ep(Mbig; backend=:sparse, parallel=true, damp=0.5, maxcycles=100, tol=1e-8)  # one factorisation per sweep
 Gpar = tpar.value
-println("parallel=true  (Jacobi, 1 refactor/sweep): $(round(tpar.time, digits=2)) s, log_ml = $(round(log_ml(Gpar), digits=4)), final δ = $(round(Gpar.lastδ, sigdigits=2)), state = $(typeof(Gpar.state))")
+println("parallel=true  (one factorisation per sweep): $(round(tpar.time, digits=2)) s, log_ml = $(round(log_ml(Gpar), digits=4)), final δ = $(round(Gpar.lastδ, sigdigits=2)), state = $(typeof(Gpar.state))")
 
 tseq = @timed ep(Mbig; backend=:sparse, parallel=false, maxcycles=2, tol=1e-8)
-println("sequential (1 refactor/site, 2 cycles only): $(round(tseq.time, digits=2)) s, log_ml = $(round(log_ml(tseq.value), digits=4))")
+println("sequential (one factorisation per site, 2 cycles only): $(round(tseq.time, digits=2)) s, log_ml = $(round(log_ml(tseq.value), digits=4))")
 println("cor(posterior mean, true field) = $(round(cor(mean(Gpar), xbig), digits=4))")
 nothing
 ````
 
 ````
 p = 3000, nnz(Q0) = 8998
-parallel=true  (Jacobi, 1 refactor/sweep): 8.08 s, log_ml = -1950.1352, final δ = 5.7e-9, state = GaussianEP.SparseState{Float64}
-[ Info: EP did not reach tolerance (δ=6.572721088859979e-5); consider damping or more quadrature nodes
-sequential (1 refactor/site, 2 cycles only): 6.27 s, log_ml = -1950.1352
+[ Info: EP fit: cycles=23, δ=5.74e-9, tol=1.0e-8, crit=rel, mode=parallel Jacobi (batch=3000), cache refresh=1, converged=true, status=converged
+parallel=true  (one factorisation per sweep): 2.4 s, log_ml = -1950.1352, final δ = 5.7e-9, state = GaussianEP.SparseState{Float64}
+[ Info: EP fit: cycles=2, δ=8.3e-6, tol=1.0e-8, crit=rel, mode=sequential, converged=false, status=maxcycles
+[ Info: EP did not reach tolerance (δ=8.302900179563868e-6); consider damping or more quadrature nodes
+sequential (one factorisation per site, 2 cycles only): 0.29 s, log_ml = -1950.1352
 cor(posterior mean, true field) = 0.6595
 
 ````

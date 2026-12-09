@@ -39,7 +39,10 @@ docs/
 ├── make.jl                        # build script (Documenter + Literate)
 ├── README.md                      # this file
 ├── notebooks/                     # Literate source scripts (*.jl), executed at build time
-│   └── gp_classification.jl       # e.g. GP classification example
+│   ├── glm_logistic.jl            # e.g. logistic regression + regularisation path
+│   ├── gmrf_sparse.jl             # e.g. sparse GMRF latent field
+│   ├── gp_classification_literate.jl
+│   └── quantile_regression.jl
 └── src/
     ├── index.md                   # landing page + quick start
     ├── api.md                     # @docs reference

@@ -2,17 +2,21 @@
 EditURL = "../../notebooks/gp_classification_literate.jl"
 ```
 
-# Gaussian-process classification with GaussianEP.jl (Literate notebook)
+# Gaussian-process classification with GaussianEP.jl
 
-Binary GP classification with expectation propagation (EP), using the
-generic product-structure interface of GaussianEP.jl (`EPModel` + `ep`).
-This is the Literate version of the standalone script
-`docs/notebooks/gp_classification.jl` (same model, same seed, same ~95%
-test accuracy) — the docs build (`julia --project=docs docs/make.jl`)
-executes this file with Literate and renders it to
-`docs/src/notebooks/gp_classification_literate.md`.
+Binary classification with a Gaussian process, fitted by expectation
+propagation: put a GP prior on a latent score `f(x)`, push it through a
+logistic link, and get back a calibrated predictive probability at any input
+— with uncertainty — rather than a bare decision boundary.
 
-Model: latent function values `f = (f(x_1), …, f(x_n))` with GP prior
+This is the tutorial for the "assemble your own model" route: instead of a
+ready-made builder you write the `EPModel` yourself (a prior precision `Q0`
+plus one `Site` per observation), which is the pattern to reuse for any model
+of the form "Gaussian latent field + non-Gaussian observations". Along the
+way you will see how to predict at new inputs from the EP fit, and how to
+plot the result with a credible band.
+
+The model: latent function values `f = (f(x_1), …, f(x_n))` with GP prior
 `f ~ N(0, K)`, `K_ij = k(x_i, x_j)` (RBF kernel from KernelFunctions.jl),
 and Bernoulli likelihood with logistic link `p(y_i | f_i) = σ(f_i)` for
 `y_i = 1` (and `σ(-f_i)` for `y_i = 0`). The posterior
@@ -27,6 +31,10 @@ GaussianEP.jl this is an `EPModel` with
 * prior precision `Q0 = (K + εI)⁻¹` as the Gaussian base measure, and
 * one rank-1 site per training point, `A_i = e_i'` with a `Logit()`
   likelihood.
+
+Run this file standalone with `julia --project=docs docs/notebooks/gp_classification_literate.jl`,
+or build the docs with `julia --project=docs docs/make.jl` — Literate then
+executes this file and renders it to `docs/src/notebooks/gp_classification_literate.md`.
 
 %% [markdown]
 ## 1. Setup
@@ -71,8 +79,11 @@ n_train = 40, n_test = 20; positives: train 18/40, test 13/20
 RBF (squared-exponential) kernel from KernelFunctions.jl with lengthscale
 `ℓ = 1` and unit signal variance. The GP prior `N(0, K)` becomes the
 Gaussian base measure of the `EPModel` through its precision
-`Q0 = (K + 1e-6 I)⁻¹`; each training point contributes one `Logit()` site
-with `A_i = e_i'` (unit row), so the site factor is `σ((2y_i-1) f_i)`.
+`Q0 = (K + 1e-6 I)⁻¹` (the jitter keeps `K` invertible); each training point
+contributes one `Logit()` site with `A_i = e_i'` (unit row), so the site
+factor is `σ((2y_i-1) f_i)` — `Logit()` reads `y` as the ±1 class label.
+Change `kern` or the `Logit()` and you have a different model with the same
+three lines.
 
 %%
 
@@ -94,10 +105,12 @@ EPModel in dim 40 with 40 sites, Q0::Matrix{Float64}
 %% [markdown]
 ## 4. Run EP
 
-`ep(M; qr = QuadRule(40))` runs expectation propagation with 40-node
-Gauss–Hermite quadrature for the tilted moments of each `Logit()` site,
-and returns the Gaussian approximation `G` with posterior latent mean
-`mean(G)`, covariance `cov(G)` and EP log marginal likelihood `log_ml(G)`.
+`ep(M)` runs expectation propagation and returns the Gaussian approximation
+`G`: `mean(G)` and `cov(G)` are the posterior latent mean and covariance,
+`se(G)` the marginal standard deviations, and `log_ml(G)` the EP estimate of
+the log marginal likelihood. The `qr` keyword sets how accurately the
+per-site integrals are evaluated; the default is fine for a logistic
+likelihood, and `QuadRule(40)` (40 nodes) is a safe explicit choice.
 
 %%
 
@@ -111,6 +124,7 @@ println("posterior latent sd     = $(round.(se(G), digits = 3))")
 ````
 
 ````
+[ Info: EP fit: cycles=5, δ=4.81e-7, tol=1.0e-6, crit=rel, mode=sequential, converged=true, status=converged
 log_ml            = -21.6692
 posterior latent mean μ = [0.931, -1.112, -1.164, 1.031, 0.957, 0.999, -1.491, 1.223, -0.643, 1.21, -0.962, -1.644, 0.046, 0.939, 1.213, 1.181, -1.555, 0.921, -1.825, 0.86, -0.914, 1.022, 0.935, 1.233, -1.795, -1.735, -1.355, 1.022, -1.528, -1.799, -0.003, 1.215, -1.575, 0.154, 1.04, -1.191, -1.74, -1.092, -0.473, -1.628]
 posterior latent sd     = [0.679, 0.575, 0.578, 0.579, 0.574, 0.661, 0.65, 0.619, 0.558, 0.611, 0.771, 0.639, 0.554, 0.676, 0.612, 0.675, 0.644, 0.572, 0.639, 0.569, 0.566, 0.658, 0.678, 0.649, 0.638, 0.637, 0.67, 0.578, 0.603, 0.638, 0.554, 0.668, 0.642, 0.555, 0.656, 0.579, 0.624, 0.732, 0.556, 0.612]
@@ -120,16 +134,19 @@ posterior latent sd     = [0.679, 0.575, 0.578, 0.579, 0.574, 0.661, 0.65, 0.619
 %% [markdown]
 ## 5. Predictive distribution at test points
 
-With `q(f) = N(μ, Σ)` over the training latents and prior `N(0, K + εI)`,
-the predictive latent at new inputs is Gaussian with
+The fit lives on the training latents, so predicting at a new input `x*` is a
+separate (cheap) step: with `q(f) = N(μ, Σ)` and prior `N(0, K + εI)`, the
+predictive latent is Gaussian with
 
 ```math
 μ* = K_*(K+εI)^{-1} μ, \qquad
 s²* = k_{**} - K_*(K+εI)^{-1}K_*^\top + K_*(K+εI)^{-1} Σ (K+εI)^{-1} K_*^\top .
 ```
 
-The predictive class probability uses the logit approximation
-`p(y* = 1 | x*) ≈ σ( μ* / √(1 + π s²*/8) )`.
+To turn the latent into a class probability, either sample from that Gaussian
+or use the standard probit-style approximation
+`p(y* = 1 | x*) ≈ σ( μ* / √(1 + π s²*/8) )`, which is what we do below
+(it is exact to a good approximation and needs no integration).
 
 %%
 
@@ -150,7 +167,7 @@ acc = mean((pte .> 0.5) .== yte)
 println("predictive probabilities at the $(length(xte)) test points:")
 println("  p = $(round.(pte, digits = 3))")
 println("  y = $(Int.(yte))")
-println("test accuracy = $(round(acc, digits = 3))  ($(round(Int, 100 * acc))%)")
+println("test accuracy = $(round(acc, digits = 3))  ($(round(Int, 100 * acc))%)\n")
 ````
 
 ````
@@ -159,13 +176,21 @@ predictive probabilities at the 20 test points:
   y = [1, 1, 0, 1, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0]
 test accuracy = 0.95  (95%)
 
+
 ````
+
+%% [markdown]
+Two things to read here: the accuracy (95% on 20 held-out points — with 10%
+label noise, one error is about what you should expect) and the *confidence*.
+Around the decision boundary the probabilities pull towards 0.5 instead of
+being confidently wrong: that is the part a plain classifier cannot give you.
 
 %% [markdown]
 ## 6. Plot
 
 EP latent mean ± 2 sd on a fine grid, with the training data (at `±1`,
-coloured by class) and the held-out test points (crosses).
+coloured by class) and the held-out test points (crosses). The band widens
+away from the data — the model telling you where it has nothing to go on.
 
 %%
 

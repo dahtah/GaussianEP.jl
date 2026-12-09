@@ -641,15 +641,19 @@ end
 
 Maximise the EP log marginal likelihood over the DECLARED hyperparameters of
 `M`, starting from the current values (or a warm start from `G`). The
-ascent uses nonlinear conjugate gradients (Polak–Ribière+ with restarts —
-plain gradient ascent crawls in the narrow valleys typical of log_ml
-surfaces), each iteration refitting warm-started (`set_hp!` → `warm_start`
+ascent uses BFGS in the unconstrained space (dense inverse-Hessian
+approximation — the hyperparameter count is small — which learns the
+curvature of the narrow valleys typical of log_ml surfaces in a few
+iterations; plain gradient ascent and nonlinear-CG crawls were tried first
+and stall: the sharp coordinates dominate the gradient and starve the flat
+ones), each iteration refitting warm-started (`set_hp!` → `warm_start`
 → `fit!`) along the fixed-point gradient of `log_ml`
 ([`logml_grad`](@ref): base `dQ0`/`dr0` parts by finite differences of the
 generated Q0/r0 closures — robust to Dual-unsafe expressions — and site parts
-through the per-likelihood analytic `dlog_dens_dθ`), with backtracking in an
-unconstrained space built from the declared bounds (positive hyperparameters
-are optimised in log-space). `qr` is the quadrature rule for the per-site
+through the per-likelihood analytic `dlog_dens_dθ`), with an
+interpolating Armijo-style backtracking line search in an unconstrained
+space built from the declared bounds (positive hyperparameters are
+optimised in log-space). `qr` is the quadrature rule for the per-site
 gradient expectations (default: per-site smart rule, see
 [`logml_grad_site`](@ref)).
 
@@ -709,8 +713,13 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
     logml = log_ml(G)
     history = [logml]
     step = step0
-    dprev = nothing                               # CG direction (z-space)
-    gprev = nothing
+    # BFGS state in the unconstrained z-space: H ≈ [∇²f]⁻¹ for the minimisation
+    # f(z) = -log_ml(z) (PD while updates are skipped on non-positive curvature),
+    # zprev/gfprev for the update (step vector and gradient difference of f)
+    k = length(z)
+    H = Matrix{Float64}(I, k, k)
+    zprev = nothing
+    gfprev = nothing
     verbose && println("autotune_logml: start log_ml=", round(logml, digits=6), " at θ=", round.(θ, sigdigits=4))
     for it in 1:maxit
         gθ = try
@@ -722,24 +731,41 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
         gz = [gθ[i] * tr[i].dθdz(z[i]) for i in eachindex(z)]
         gn = sqrt(sum(abs2, gz))
         gn < 1e-12 && break                       # already stationary
-        # Polak–Ribière+ conjugate direction (restart when β ≤ 0), with the
-        # standard ascent safeguard: PR+ only enforces β ≥ 0, but on strongly
-        # curved valleys β·dprev can dominate steepest descent and produce a
-        # direction with dot(gz, dir) ≤ 0 — then NO step size improves and the
-        # line search fails while the gradient is still large. Restart from
-        # the pure gradient whenever the CG direction is not uphill.
-        gdir = gz ./ gn                          # pure gradient (steepest) direction
-        dir = gdir
-        if dprev !== nothing && gprev !== nothing
-            β = dot(gz, gz .- gprev) / dot(gprev, gprev)
-            if β > 0
-                dtry = gdir .+ β .* dprev        # CG: keep the previous direction
-                dot(gz, dtry) > 1e-12 * gn && (dir = dtry)
+        gf = -gz                                  # gradient of f = -log_ml
+        # BFGS inverse-Hessian update from the PREVIOUS accepted step
+        if zprev !== nothing
+            svec = z .- zprev                     # step in z-space
+            yvec = gf .- gfprev                   # gradient change of f
+            sy = dot(svec, yvec)
+            if sy > 1e-14 * (dot(svec, svec) + dot(yvec, yvec))
+                # positive curvature: update H ← (I-ρsy')H(I-ρys') + ρss'
+                ρ = 1 / sy
+                A = Matrix{Float64}(I, k, k) .- ρ .* svec .* yvec'
+                H = A * H * A' .+ ρ .* svec .* svec'
             end
+            # non-positive curvature (can happen with warm-start fit noise):
+            # skip the update — H stays PD from the previous iterations
         end
-        dprev, gprev = dir, gz
+        zprev = copy(z)
+        gfprev = gf
+        # search direction: BFGS direction H·gf (ascent for log_ml, as H is
+        # PD); normalise so the step length is in z-units and the trust
+        # radius step_max keeps its meaning
+        dir = -(H * gf)                           # = H·gz, uphill for log_ml
+        ndir = norm(dir)
+        gdir = gz ./ gn                           # pure gradient direction
+        if ndir < 1e-12 * gn || dot(gz, dir) <= 1e-12 * gn * ndir
+            # H degenerated (should not happen while updates are gated, but
+            # be safe): restart from steepest ascent
+            dir = gdir
+        else
+            dir = dir ./ ndir
+        end
         # one line-search evaluation at step s (rebuild + warm refit); returns
-        # (log_ml, G, z, θ) or nothing if the step failed/diverged
+        # (result, φ(s)): result = (log_ml, G, z, θ) when the step improved,
+        # nothing otherwise; φ(s) is the trial log_ml when a VALUE was
+        # obtained (fit converged, but maybe no improvement), nothing if the
+        # fit threw — the backtracking uses it for quadratic interpolation
         function try_step(s)
             ztry = z .+ s .* dir
             θtry = [tr[i].from_z(ztry[i]) for i in eachindex(z)]
@@ -748,35 +774,53 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
                 Gt = warm_start(M.model, G; backend=backend)
                 fit!(Gt; tol=tol, fit_kwargs...)
                 lml = log_ml(Gt)
-                (converged(Gt) && lml > logml) || return nothing
-                return (lml, Gt, ztry, θtry)
+                converged(Gt) || return (nothing, lml)
+                lml > logml || return (nothing, lml)
+                return ((lml, Gt, ztry, θtry), lml)
             catch
-                return nothing
+                return (nothing, nothing)
             end
         end
         # line search: BACKTRACK from the trust radius, then EXPAND while it
-        # keeps improving (so the radius recovers quickly after a collapse)
+        # keeps improving (so the radius recovers quickly after a collapse).
+        # Backtracking uses QUADRATIC INTERPOLATION with the known slope
+        # dφ/ds(0) = dot(gz, dir) at the current point: blind halving needs
+        # many trials to find the scale of a narrow valley. The parabola
+        # through (0, φ0, φ'(0)) and (s, φ(s)) has maximiser
+        # s* = -φ'(0)·s² / (2(φ(s) − φ0 − φ'(0)·s)); cap to [s/8, s/2] to keep
+        # bracketing, fall back to halving when the trial gave no value.
         improved = false
         s_acc = nothing
         s = step
-        for _ in 1:12
-            r = try_step(s)
+        φ0 = logml
+        dφ0 = dot(gz, dir)                          # > 0: dir is uphill
+        for _ in 1:16
+            r, φs = try_step(s)
             if r !== nothing
                 s_acc = (s, r)
                 break
             end
-            s *= 0.5
+            if φs !== nothing
+                denom = φs - φ0 - dφ0 * s          # < 0 whenever the step failed
+                snew = denom < 0 ? -dφ0 * s^2 / (2 * denom) : s / 2
+                s = clamp(snew, s / 8, s / 2)
+            else
+                s *= 0.5
+            end
         end
         if s_acc === nothing && dir !== gdir
-            # no improving step along the CG direction (possible when the
-            # safeguard above was insufficient, e.g. fit noise): restart from
-            # the pure gradient direction once before giving up. NB compare
-            # against gdir by IDENTITY — dir === gdir iff the direction was
-            # already the pure gradient (a value test would defeat the point)
-            dprev = dir = gdir
+            # no improving step along the BFGS direction (possible when H has
+            # become stale, e.g. warm-start fit noise): reset the Hessian
+            # approximation and retry once from the pure gradient direction
+            # before giving up. NB compare against gdir by IDENTITY —
+            # dir === gdir iff the direction was already the pure gradient
+            # (a value test would defeat the point)
+            H = Matrix{Float64}(I, k, k)
+            dir = gdir
+            dφ0 = dot(gz, dir)
             s = step
-            for _ in 1:12
-                r = try_step(s)
+            for _ in 1:16
+                r, _ = try_step(s)
                 if r !== nothing
                     s_acc = (s, r)
                     break
@@ -788,9 +832,9 @@ function autotune_logml(M::HPModel; G::Union{Nothing,EPApprox}=nothing,
             improved = true
             s2 = s_acc[1] * 2
             while s2 <= step_max
-                r = try_step(s2)
-                r === nothing && break
-                s_acc = (s2, r)
+                r2, _ = try_step(s2)
+                r2 === nothing && break
+                s_acc = (s2, r2)
                 s2 *= 2
             end
             s, r = s_acc
